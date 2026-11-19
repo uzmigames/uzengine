@@ -70,6 +70,7 @@ struct CookArgs {
     bool verbose = false;      ///< Enable debug-level logging
     bool noCompress = false;   ///< Skip BC compression for textures (keep RGBA8)
     bool texturesOnly = false; ///< Only register TextureImporter (skip FBX/mesh/shader)
+    bool generateLightmapUVs = false;
 };
 
 /// Parses CLI arguments into a CookArgs struct.
@@ -92,11 +93,13 @@ static bool ParseArgs(int argc, char** argv, CookArgs& args) {
             args.noCompress = true;
         } else if (arg == "--textures-only") {
             args.texturesOnly = true;
+        } else if (arg == "--generate-lightmap-uvs") {
+            args.generateLightmapUVs = true;
         }
     }
 
     if (args.sourceDir.empty() || args.outputDir.empty()) {
-        std::cerr << "Usage: uzcook --source <dir> --output <dir> [--pak <name>] [--verbose] [--no-compress]\n";
+        std::cerr << "Usage: uzcook --source <dir> --output <dir> [--pak <name>] [--verbose] [--no-compress] [--generate-lightmap-uvs]\n";
         return false;
     }
     return true;
@@ -430,6 +433,14 @@ int main(int argc, char** argv) {
         auto sidecarResult = uz::ReadSidecarFile(sidecarPath);
         bool canSkip = sidecarResult.success &&
             !uz::NeedsReimport(sidecarResult.sidecar, sourceHashHex, importer->Version());
+        const bool meshImporter = std::string(importer->Name()) == "mesh" ||
+                                  std::string(importer->Name()) == "fbx";
+        if (canSkip && meshImporter) {
+            const auto& saved = sidecarResult.sidecar.options;
+            const auto it = saved.find("generate_lightmap_uvs");
+            const bool previous = it != saved.end() && it->second == "true";
+            if (previous != args.generateLightmapUVs) canSkip = false;
+        }
 
         // Binary staleness: if uzcook was recompiled after the sidecar was
         // written, importer code may have changed — force reimport.
@@ -480,6 +491,7 @@ int main(int argc, char** argv) {
         }
 
         uz::AssetImportOptions options;
+        options.generateLightmapUVs = meshImporter && args.generateLightmapUVs;
 
         if (std::string(importer->Name()) == "shader") {
             options.entryPoint = "main";
@@ -530,6 +542,8 @@ int main(int argc, char** argv) {
                                      std::to_string(static_cast<uint32_t>(t->options.textureCompression)) +
                                      (t->options.textureSRGB ? "srgb" : "linear");
             uint64_t optionsHash = uz::AssetCache::HashString(optionsStr);
+            if (t->options.generateLightmapUVs)
+                optionsHash = uz::AssetCache::HashString(optionsStr + "generate-lightmap-uvs");
             uint64_t cacheKey = uz::AssetCache::ComputeKey(
                 t->importer->Name(), t->importer->Version(), t->sourceHash, optionsHash);
 
@@ -594,6 +608,7 @@ int main(int argc, char** argv) {
                     {"entry_point", t->options.entryPoint},
                     {"texture_format", TextureFormatName(t->options.textureCompression)},
                     {"texture_srgb", t->options.textureSRGB ? "true" : "false"},
+                    {"generate_lightmap_uvs", t->options.generateLightmapUVs ? "true" : "false"},
                 };
                 std::string cachePath = cache.CacheDirectory() + "/imported/" +
                                         uz::HashToHex(cacheKey) + ".bin";

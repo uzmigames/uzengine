@@ -117,8 +117,7 @@ TEST(UzMeshFormat, Write_OutputStartsWithMagicAndVersion) {
     std::memcpy(&parsed, blob.data(), sizeof(UzMeshHeader));
     EXPECT_EQ(parsed.magic, kUzMeshMagic);
     EXPECT_EQ(parsed.magic, 0x534D5A55u);
-    EXPECT_EQ(parsed.version, kUzMeshVersion);
-    EXPECT_EQ(parsed.version, 2u);
+    EXPECT_EQ(parsed.version, 2u); // Unflagged writes preserve the v2 wire format.
 }
 
 TEST(UzMeshFormat, Write_VertexDataOffset_Is64ByteAligned) {
@@ -173,7 +172,7 @@ TEST(UzMeshFormat, Roundtrip_Triangle_HeaderFieldsMatch) {
     auto r = ReadUzMesh(blob);
     ASSERT_TRUE(r.success) << r.error;
     EXPECT_EQ(r.file.header.magic, kUzMeshMagic);
-    EXPECT_EQ(r.file.header.version, kUzMeshVersion);
+    EXPECT_EQ(r.file.header.version, 2u);
     EXPECT_EQ(r.file.header.flags, 0u);
     EXPECT_EQ(r.file.header.lodCount, 1u);
     EXPECT_EQ(r.file.header.totalSubmeshCount, 1u);

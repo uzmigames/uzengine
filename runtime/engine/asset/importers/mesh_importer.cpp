@@ -10,6 +10,8 @@
 #include "sdf_baker.h"
 #include "uzmesh_format.h"
 #include "uzsdf_format.h"
+#include "lightmap_uv_generator.h"
+#include "vertex.h"
 
 #include <fastgltf/core.hpp>
 #include <fastgltf/tools.hpp>
@@ -332,7 +334,7 @@ const char* MeshImporter::Name() const {
 }
 
 uint32_t MeshImporter::Version() const {
-    return 2;
+    return 3;
 }
 
 const std::vector<std::string>& MeshImporter::Extensions() const {
@@ -342,7 +344,7 @@ const std::vector<std::string>& MeshImporter::Extensions() const {
 AssetImportResult MeshImporter::Import(
     const std::vector<uint8_t>& sourceData,
     const std::string& sourceName,
-    const AssetImportOptions& /*options*/) {
+    const AssetImportOptions& options) {
     UZ_PROFILE_FUNCTION();
 
     AssetImportResult result;
@@ -435,6 +437,9 @@ AssetImportResult MeshImporter::Import(
     std::vector<VertexPosNormUV> allVertices;
     std::vector<uint32_t> allIndices;
     std::vector<float> allTangents; // 4 floats per vertex (tx, ty, tz, w)
+    std::vector<float> lightmapUVs;
+    bool hasLightmapUVs = false;
+    bool missingLightmapUVs = false;
     std::vector<UzMeshSubmesh> submeshes;
 
     for (size_t primIdx = 0; primIdx < mesh.primitives.size(); ++primIdx) {
@@ -459,6 +464,7 @@ AssetImportResult MeshImporter::Import(
         // Allocate vertices for this primitive
         const size_t primVertStart = allVertices.size();
         allVertices.resize(primVertStart + vertexCount);
+        lightmapUVs.resize(allVertices.size() * 2);
 
         // Read positions
         fastgltf::iterateAccessorWithIndex<fastgltf::math::fvec3>(
@@ -494,6 +500,23 @@ AssetImportResult MeshImporter::Import(
                     v.uv[0] = uv[0];
                     v.uv[1] = uv[1];
                 });
+        }
+
+        auto uv1It = prim.findAttribute("TEXCOORD_1");
+        if (uv1It != prim.attributes.end()) {
+            const auto& accessor = gltf.accessors[uv1It->accessorIndex];
+            if (accessor.count != vertexCount) {
+                result.error = "TEXCOORD_1 count differs from POSITION";
+                return result;
+            }
+            hasLightmapUVs = true;
+            fastgltf::iterateAccessorWithIndex<fastgltf::math::fvec2>(
+                gltf, accessor, [&](fastgltf::math::fvec2 uv, std::size_t idx) {
+                    lightmapUVs[(primVertStart + idx) * 2] = uv[0];
+                    lightmapUVs[(primVertStart + idx) * 2 + 1] = uv[1];
+                });
+        } else {
+            missingLightmapUVs = true;
         }
 
         // Read tangents (optional — generate if missing)
@@ -598,6 +621,36 @@ AssetImportResult MeshImporter::Import(
         return result;
     }
 
+    if (options.generateLightmapUVs && missingLightmapUVs) {
+        std::vector<float> positions(allVertices.size() * 3), normals(positions.size());
+        std::vector<float> uv0(allVertices.size() * 2);
+        for (size_t i = 0; i < allVertices.size(); ++i) {
+            std::copy_n(allVertices[i].position, 3, positions.data() + i * 3);
+            std::copy_n(allVertices[i].normal, 3, normals.data() + i * 3);
+            std::copy_n(allVertices[i].uv, 2, uv0.data() + i * 2);
+        }
+        auto generated = GenerateLightmapUVs({positions.data(), normals.data(), uv0.data(),
+            allIndices.data(), static_cast<uint32_t>(allVertices.size()),
+            static_cast<uint32_t>(allIndices.size())});
+        if (!generated.success) {
+            result.error = generated.error;
+            return result;
+        }
+        std::vector<VertexPosNormUV> vertices(generated.vertexCount);
+        std::vector<float> tangents(generated.vertexCount * 4);
+        for (size_t i = 0; i < vertices.size(); ++i) {
+            const auto source = generated.vertexRemap[i];
+            vertices[i] = allVertices[source];
+            std::copy_n(allTangents.data() + source * 4, 4, tangents.data() + i * 4);
+        }
+        allVertices = std::move(vertices);
+        allTangents = std::move(tangents);
+        allIndices = std::move(generated.indices);
+        lightmapUVs = std::move(generated.uvs);
+        hasLightmapUVs = true;
+    }
+    if (!hasLightmapUVs) lightmapUVs.clear();
+
     // ── Meshopt: optimize vertex cache ordering ──
     // Optimization is applied globally across all submeshes. The submesh
     // index ranges remain valid because meshopt_optimizeVertexCache only
@@ -606,6 +659,16 @@ AssetImportResult MeshImporter::Import(
     meshopt_optimizeVertexCache(
         optimizedIndices.data(), allIndices.data(),
         allIndices.size(), allVertices.size());
+    if (hasLightmapUVs) {
+        // Keep material index ranges intact; UV1 vertices can cross chart boundaries.
+        for (const auto& sub : submeshes)
+            meshopt_optimizeVertexCache(optimizedIndices.data() + sub.indexOffset,
+                allIndices.data() + sub.indexOffset, sub.indexCount, allVertices.size());
+    }
+    std::vector<uint32_t> uvRemap(allVertices.size());
+    if (hasLightmapUVs)
+        meshopt_optimizeVertexFetchRemap(uvRemap.data(), optimizedIndices.data(),
+            optimizedIndices.size(), allVertices.size());
 
     // ── Meshopt: optimize vertex fetch (reorders vertices for cache locality) ──
     std::vector<VertexPosNormUV> optimizedVertices(allVertices.size());
@@ -629,6 +692,14 @@ AssetImportResult MeshImporter::Import(
     meshopt_optimizeVertexFetchRemap(
         remap.data(), optimizedIndices.data(),
         optimizedIndices.size(), allVertices.size());
+    if (hasLightmapUVs) remap = uvRemap;
+    if (hasLightmapUVs) {
+        std::vector<float> reordered(finalVertexCount * 2);
+        for (size_t i = 0; i < allVertices.size(); ++i)
+            if (remap[i] < finalVertexCount)
+                std::copy_n(lightmapUVs.data() + i * 2, 2, reordered.data() + remap[i] * 2);
+        lightmapUVs = std::move(reordered);
+    }
 
     // Build remapped tangent array matching the new vertex order.
     // remap[oldIdx] = newIdx. We need tangents indexed by new vertex index.
@@ -733,15 +804,45 @@ AssetImportResult MeshImporter::Import(
     header.indexCount = static_cast<uint32_t>(allLodIndices.size());
     header.vertexStride = sizeof(VertexPosNormUV);
     header.indexStride = sizeof(uint32_t);
+    if (hasLightmapUVs) {
+        // UV1 uses the runtime 48B vertex plus an independent trailing stream.
+        header.flags |= kUzMeshFlag_HasLightmapUV;
+        header.vertexStride = sizeof(Vertex);
+        for (auto& sub : submeshes) sub.vertexOffset = 0; // indices are global
+        size_t indexOffset = autoLODs[0].indices.size();
+        for (size_t i = 1; i < lods.size(); ++i) {
+            lods[i].submeshOffset = static_cast<uint32_t>(submeshes.size());
+            lods[i].submeshCount = 1;
+            UzMeshSubmesh sub;
+            sub.indexOffset = static_cast<uint32_t>(indexOffset);
+            sub.indexCount = static_cast<uint32_t>(autoLODs[i].indices.size());
+            submeshes.push_back(sub);
+            indexOffset += sub.indexCount;
+        }
+        header.totalSubmeshCount = static_cast<uint32_t>(submeshes.size());
+    }
 
     // Serialize vertex/index data as raw byte arrays
     std::vector<uint8_t> vertexData(finalVertexCount * sizeof(VertexPosNormUV));
     std::memcpy(vertexData.data(), optimizedVertices.data(), vertexData.size());
+    if (hasLightmapUVs) {
+        std::vector<Vertex> vertices(finalVertexCount);
+        for (size_t i = 0; i < finalVertexCount; ++i) {
+            const auto& v = optimizedVertices[i];
+            vertices[i].position = {v.position[0], v.position[1], v.position[2]};
+            vertices[i].normal = {v.normal[0], v.normal[1], v.normal[2]};
+            vertices[i].texcoord = {v.uv[0], v.uv[1]};
+            vertices[i].tangent = {remappedTangents[i*4], remappedTangents[i*4+1],
+                remappedTangents[i*4+2], remappedTangents[i*4+3]};
+        }
+        vertexData.resize(vertices.size() * sizeof(Vertex));
+        std::memcpy(vertexData.data(), vertices.data(), vertexData.size());
+    }
 
     std::vector<uint8_t> indexData(allLodIndices.size() * sizeof(uint32_t));
     std::memcpy(indexData.data(), allLodIndices.data(), indexData.size());
 
-    result.data = WriteUzMesh(header, lods, submeshes, vertexData, indexData);
+    result.data = WriteUzMesh(header, lods, submeshes, vertexData, indexData, {}, lightmapUVs);
     result.success = true;
 
     UZ_LOG(Asset, Info,

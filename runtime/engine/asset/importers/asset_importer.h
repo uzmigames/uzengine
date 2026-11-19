@@ -84,6 +84,7 @@ struct AssetImportOptions {
     std::string format;                ///< Output bytecode format: "dxil" or "spirv"
     std::vector<std::string> defines;  ///< Preprocessor defines (e.g., "USE_PBR=1", "DEBUG")
     bool debug = false;                ///< Include debug symbols and validation info in output
+    bool generateLightmapUVs = false;   ///< Opt-in xatlas generation for missing UV1.
 
     // ── Texture-specific options ──────────────────────────────────────────────
     /// Target pixel format for texture imports. When set to a BC format, the

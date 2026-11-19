@@ -11,6 +11,9 @@
 ///   skinned vertex data (56 bytes/vertex). `reserved[0]` stores the byte
 ///   length of a null-terminated skeleton filepath string appended after
 ///   the index data region. Version 1 files remain fully loadable.
+/// - **v3**: Optional UV1 side stream, enabled by kUzMeshFlag_HasLightmapUV.
+///   Two float32 values per vertex follow the optional skeleton path.
+///   Writers retain v2 bytes when this flag is absent.
 ///
 /// # Endianness
 /// All multi-byte fields are little-endian (native x86/ARM LE). No byte-swap
@@ -34,6 +37,7 @@
 ///          0..63 bytes                   [Padding] zeros to 64-byte boundary
 ///          indexCount * indexStride      [Index Data] uint16 or uint32 indices
 ///          skeletonPathLength bytes      [v2 Skinned] skeleton filepath (null-terminated)
+///          vertexCount * 8 bytes         [v3 UV1] only with HasLightmapUV flag
 /// ```
 ///
 /// # Validation Rules
@@ -41,7 +45,7 @@
 /// 1. File size >= 64 bytes (header fits).
 /// 2. `magic == 0x534D5A55` ("UZMS" in LE).
 /// 3. `version <= kUzMeshVersion` (reject future versions).
-/// 4. `flags` contains only known bits (`kUzMeshFlag_Skinned`).
+/// 4. `flags` contains only known bits (Skinned and HasLightmapUV).
 /// 5. `indexStride` is 2 or 4.
 /// 6. `vertexStride > 0`.
 /// 7. `vertexDataOffset` and `indexDataOffset` are within file bounds.
@@ -98,13 +102,17 @@ static constexpr uint32_t kUzMeshMagic = 0x534D5A55;
 /// - **v2**: Skeletal mesh support — adds `kUzMeshFlag_Skinned` flag. When set,
 ///   `reserved[0]` holds `skeletonPathLength` and a null-terminated skeleton
 ///   filepath string is appended after the index data region.
-static constexpr uint32_t kUzMeshVersion = 2;
+static constexpr uint32_t kUzMeshVersion = 3;
 
 /// Mesh contains skinned vertex data (`SkinnedVertex`, 56 bytes/vertex) and
 /// a skeleton filepath string appended after the index data region.
 /// When this flag is set, `vertexStride` must be 56 and `reserved[0]` holds
 /// the byte length of the skeleton path string (including null terminator).
 static constexpr uint32_t kUzMeshFlag_Skinned = 0x1;
+
+/// v3: float2[vertexCount] follows the index data and optional skeleton path.
+/// The interleaved vertex stride is unchanged. Unflagged writes remain v2.
+static constexpr uint32_t kUzMeshFlag_HasLightmapUV = 0x2;
 
 /// Alignment boundary (in bytes) for vertex and index data regions.
 /// Matches GPU cache line size for zero-copy upload on most hardware.
@@ -125,8 +133,8 @@ static constexpr uint32_t kUzMeshDataAlignment = 64;
 /// Offset  Size  Field
 /// ──────  ────  ─────────────────────────────────────────
 /// 0x00    4     magic              "UZMS" = 0x534D5A55
-/// 0x04    4     version            1 or 2
-/// 0x08    4     flags              bit 0 = kUzMeshFlag_Skinned
+/// 0x04    4     version            1, 2 or 3
+/// 0x08    4     flags              bit 0 = Skinned, bit 1 = HasLightmapUV
 /// 0x0C    4     lodCount           [0, 256] typical
 /// 0x10    4     totalSubmeshCount  sum of all LOD submeshCounts
 /// 0x14    4     vertexCount        total vertices in buffer
@@ -140,7 +148,7 @@ static constexpr uint32_t kUzMeshDataAlignment = 64;
 /// ```
 struct UzMeshHeader {
     uint32_t magic = kUzMeshMagic;          ///< Must be `kUzMeshMagic` (0x534D5A55, "UZMS"). First validation check.
-    uint32_t version = kUzMeshVersion;      ///< Format version (currently 2). Reject if > kUzMeshVersion.
+    uint32_t version = kUzMeshVersion;      ///< Maximum supported version is 3; unflagged writes use v2.
     uint32_t flags = 0;                     ///< Bit field: bit 0 = `kUzMeshFlag_Skinned`. Reject unknown bits.
     uint32_t lodCount = 0;                  ///< Number of LOD levels (0 is valid for empty mesh).
     uint32_t totalSubmeshCount = 0;         ///< Total submesh count across all LODs. Must equal sum of all LOD submeshCounts.
@@ -268,6 +276,8 @@ static_assert(sizeof(VertexPosNormUV) == 32, "VertexPosNormUV must be exactly 32
 /// * `skeletonPath` - Skeleton filepath for skinned meshes. When non-empty,
 ///   the writer sets `kUzMeshFlag_Skinned` in `header.flags` and stores the
 ///   null-terminated path after the index data region. Pass empty for static meshes.
+/// * `lightmapUVs` - Two floats per vertex when HasLightmapUV is set; otherwise ignored.
+///   A flagged stream with the wrong length returns an empty buffer.
 ///
 /// # Returns
 /// Complete .uzmesh file bytes. Vertex and index data regions are 64-byte
@@ -279,7 +289,8 @@ static_assert(sizeof(VertexPosNormUV) == 32, "VertexPosNormUV must be exactly 32
     const std::vector<UzMeshSubmesh>& submeshes,
     const std::vector<uint8_t>& vertexData,
     const std::vector<uint8_t>& indexData,
-    const std::string& skeletonPath = {});
+    const std::string& skeletonPath = {},
+    const std::vector<float>& lightmapUVs = {});
 
 /// Deserialized contents of a .uzmesh file.
 struct UzMeshFile {
@@ -289,6 +300,7 @@ struct UzMeshFile {
     std::vector<uint8_t> vertexData;      ///< Raw vertex bytes
     std::vector<uint8_t> indexData;       ///< Raw index bytes
     std::string skeletonPath;             ///< Skeleton filepath (v2 skinned meshes). Empty for static meshes.
+    std::vector<float> lightmapUVs;        ///< v3 UV1 side stream: two floats per vertex.
 };
 
 /// Result of parsing a .uzmesh binary blob.

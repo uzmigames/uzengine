@@ -90,9 +90,9 @@ TEST(MeshImporter, Name_ReturnsExactString) {
     EXPECT_STREQ(imp.Name(), "mesh");
 }
 
-TEST(MeshImporter, Version_ReturnsTwo) {
+TEST(MeshImporter, Version_ReturnsThree) {
     MeshImporter imp;
-    EXPECT_EQ(imp.Version(), 2u);
+    EXPECT_EQ(imp.Version(), 3u);
 }
 
 TEST(MeshImporter, Extensions_ContainsGlb) {
@@ -186,7 +186,7 @@ TEST(MeshImporter, Import_ValidGlb_OutputHasCorrectMagic) {
     UzMeshHeader h;
     std::memcpy(&h, r.data.data(), sizeof(h));
     EXPECT_EQ(h.magic, kUzMeshMagic);
-    EXPECT_EQ(h.version, kUzMeshVersion);
+    EXPECT_EQ(h.version, 2u); // No UV1: preserve legacy bytes.
 }
 
 TEST(MeshImporter, Import_ValidGlb_HasOneLOD) {

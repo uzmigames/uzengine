@@ -184,7 +184,9 @@ Mesh LoadMeshFromMemory(const std::vector<uint8_t>& data, const std::string& nam
             // Strip bone data: copy first 48 bytes per vertex into the static
             // bind-pose stream, but keep a full 56 B copy in `skinnedVertexData`
             // so the GPU skinning compute shader can read the original stream.
-            if (srcStride > dstStride && vertCount > 0) {
+            const bool skinned = (uz.header.flags & kUzMeshFlag_Skinned) ||
+                (srcStride > dstStride && !(uz.header.flags & kUzMeshFlag_HasLightmapUV));
+            if (skinned && srcStride > dstStride && vertCount > 0) {
                 mesh.vertexData.resize(static_cast<size_t>(vertCount) * dstStride);
                 for (uint32_t i = 0; i < vertCount; ++i) {
                     std::memcpy(mesh.vertexData.data() + static_cast<size_t>(i) * dstStride,
@@ -197,6 +199,7 @@ Mesh LoadMeshFromMemory(const std::vector<uint8_t>& data, const std::string& nam
                 mesh.vertexData = uz.vertexData;
             }
             mesh.indexData = uz.indexData;
+            mesh.lightmapUVs = uz.lightmapUVs;
 
             // LOD0 index count from submesh descriptors. Summed in 64-bit and
             // bounded by the parsed index count: the UZMH header built below

@@ -107,8 +107,10 @@ LightmapUVOutput GenerateLightmapUVs(const LightmapUVInput& input,
 
     // Remap vertex attributes using xref (xatlas may split vertices at chart boundaries)
     output.positions.resize(outMesh.vertexCount * 3);
+    output.vertexRemap.resize(outMesh.vertexCount);
     for (uint32_t i = 0; i < outMesh.vertexCount; ++i) {
         const uint32_t origIdx = outMesh.vertexArray[i].xref;
+        output.vertexRemap[i] = origIdx;
         output.positions[i * 3 + 0] = input.positions[origIdx * 3 + 0];
         output.positions[i * 3 + 1] = input.positions[origIdx * 3 + 1];
         output.positions[i * 3 + 2] = input.positions[origIdx * 3 + 2];
