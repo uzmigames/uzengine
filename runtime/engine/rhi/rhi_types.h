@@ -202,6 +202,9 @@ enum class RHIFormat : uint8_t {
     D32Float,                 ///< 32-bit float depth, no stencil.
     D24UnormS8Uint,           ///< 24-bit depth + 8-bit stencil.
     D32FloatS8Uint,           ///< 32-bit float depth + 8-bit stencil (+ 24 padding).
+
+    // Append new formats to preserve all existing numeric values.
+    BC6HUf16,                ///< BPTC: unsigned floating-point HDR RGB (16 bytes/4x4), linear.
 };
 
 /// Returns the number of bytes per texel for the given format.
@@ -217,13 +220,14 @@ enum class RHIFormat : uint8_t {
         case RHIFormat::BC4Unorm:
         case RHIFormat::BC5Unorm:
         case RHIFormat::BC7Unorm: case RHIFormat::BC7Srgb:
+        case RHIFormat::BC6HUf16:
             return true;
         default: return false;
     }
 }
 
 /// Returns bytes per 4x4 block for block-compressed formats.
-/// 8 for BC1/BC4, 16 for BC3/BC5/BC7. Returns 0 for non-BC formats.
+/// 8 for BC1/BC4, 16 for BC3/BC5/BC6H/BC7. Returns 0 for non-BC formats.
 [[nodiscard]] constexpr uint32_t BytesPerBlock(RHIFormat format) {
     switch (format) {
         case RHIFormat::BC1Unorm: case RHIFormat::BC1Srgb:   return 8;
@@ -231,6 +235,7 @@ enum class RHIFormat : uint8_t {
         case RHIFormat::BC3Unorm: case RHIFormat::BC3Srgb:   return 16;
         case RHIFormat::BC5Unorm:                             return 16;
         case RHIFormat::BC7Unorm: case RHIFormat::BC7Srgb:   return 16;
+        case RHIFormat::BC6HUf16:                            return 16;
         default: return 0;
     }
 }

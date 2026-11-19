@@ -1,14 +1,14 @@
-> **Lane note 2026-11-19 (Phase A CPU plumbing):** D1-B adopted: optional UZMS v3 UV1 side stream, with unflagged v2 bytes preserved and runtime `Vertex` still 48 B. Completed below: 1.1.1 CPU/format half, 1.1.2, 1.1.3 importer wiring, 4.2 and 4.3 for Phase A. Pinned Zig build: exit 0, 174 shaders; layouts 107/44/21 agree; CPU suite: 8295 ran, 8282 passed, 13 existing platform/capability skips, 0 failed, exit 0. `LightmapUVStream.*` 9/9 and existing `LightmapUVTest.*` 3/3 pass. No GPU binding, baking, BC6H, sampling, scene integration, or render behavior was added. All remaining work is Phase B/C/D/E, still gated on D2-D5. Assessment: `E:/UzmiEngine/_evidence/lighting/baked-lightmap/report.md`; implementation and crash-fix evidence: `E:/UzmiEngine/_evidence/lighting/baked-lightmap-phaseA/report.md`.
+> **Lane note 2026-11-19 (assessment, no code):** 0/27 ticked. Real state on tip fa2f9598: xatlas wrapper `GenerateLightmapUVs()` + 3 passing gtests exist (archive 2.60.0 §3) but are not wired into import; runtime `Vertex` is a fixed 48 B struct with no UV1; `.uzmesh` has no UV1 stream; no BC6H, no baker, no pass, no deferred sampling. Every slice is gated by a user decision (D1 UV1 side-stream vs wider Vertex, D2 GBuffer integration — the deferred fullscreen pass has no UV access, D3 bake engine — DXR path tracer vs radiance cache, D4 `.uztexture`+BC6H vs new `.uzlightmap`, D5 per-instance atlas granularity). See `E:/UzmiEngine/_evidence/lighting/baked-lightmap/report.md` for the assessment and the recommended Phase A–E breakdown.
 
 ## 1. Implementation
 
 ### 1.1 Lightmap UV2 Support
-- [x] 1.1.1 Extend mesh format to include UV2 (lightmap UVs) channel — Phase A CPU/format half only.
-  - note: D1-B implemented: `kUzMeshFlag_HasLightmapUV`, trailing float2 per vertex after optional skeleton path, `Mesh::lightmapUVs`, v2 golden-byte identity, flagged and legacy skinned loads proven. Main UV1 vertex strides remain 48/56 B. GPU-side binding/fetch remains unchecked work for Phase C after D2.
-- [x] 1.1.2 Parse UV2 from glTF `TEXCOORD_1` attribute during mesh import.
-  - note: glTF UV1 and FBX UV set 1 reach the CPU mesh side stream. Tests preserve UV-to-position correspondence through vertex fetch remapping and exercise FBX alternate and malformed mappings.
-- [x] 1.1.3 Auto-generate lightmap UVs (xatlas or simple planar unwrap) for meshes without UV2 — Phase A importer wiring.
-  - note: opt-in `uzcook --generate-lightmap-uvs` reaches glTF/FBX importers and cache invalidation. Default OFF. xatlas split remap is applied to geometry, UV0, tangents, indices, and FBX bone data. Cube split/remap and opt-in tests pass. Per-instance atlas allocation remains 1.1.4.
+- [ ] 1.1.1 Extend mesh vertex format to include UV2 (lightmap UVs) channel.
+  - note: `VertexFormatFlags::HasUV1` (vertex_layout.h) is an IA-descriptor only — engine uses bindless StructuredBuffer fetch of a fixed 48 B `Vertex` mirrored in 4 HLSL structs; `mesh_io.cpp` treats stride>48 as skinned. Blocked on D1 (recommend UZMS v3 side-stream flag + trailing float2 region).
+- [ ] 1.1.2 Parse UV2 from glTF `TEXCOORD_1` attribute during mesh import.
+  - note: `mesh_importer.cpp:488` reads only `TEXCOORD_0`; intermediate `VertexPosNormUV` has no uv1 slot. Needs D1 sink first (Phase A).
+- [ ] 1.1.3 Auto-generate lightmap UVs (xatlas or simple planar unwrap) for meshes without UV2.
+  - note: generator EXISTS and is proven — `lightmap_uv_generator.{h,cpp}` + `LightmapUVTest.*` 3/3 PASS (2026-11-19, main-tree test_runtime.exe, sources identical to tip). NOT wired into MeshImporter/FBX (`--generate-lightmap-uvs` deferred in 2.60.0 §3.2); xatlas splits vertices, so the importer must apply the remap. Wiring is Phase A after D1.
 - [ ] 1.1.4 Pack lightmap UVs into atlas coordinates (0-1 range per mesh, scaled by atlas allocation).
   - note: blocked on D5 (per-instance scale/bias in `.uzscene` vs xatlas multi-mesh packing at bake time).
 
@@ -19,8 +19,8 @@
   - note: SSGI is screen-space and cannot drive a bake; radiance cache is a sparse probe cache. Engine has a DXR path tracer + light BVH (`passes/pathtracing`) — recommended bake engine (D3). World pos per texel needs a UV1-chart raster pass first.
 - [ ] 1.2.3 Implement denoising pass (bilateral filter or SVGF) on baked lightmap to reduce noise.
   - note: NRD exists but is screen-space; texture-space à-trous + seam dilation recommended. Phase D.
-- [ ] 1.2.4 Compress and save lightmap as `.uzlightmap` asset (BC6H compressed HDR).
-  - note: no BC6H anywhere (`RHIFormat` has BC1/3/4/5/7 only; `.uztexture` `TextureFormat` likewise; basis_universal BC6H encoder sources present but only the transcoder is compiled). Blocked on D4 (recommend reuse `.uztexture` + BC6H enums; RGBA16F allowed first). Phase B.
+- [x] 1.2.4 Save pre-encoded BC6H HDR in `.uztexture` — Phase B format half only.
+  - note: D4 adopted: reuse `.uztexture`; append `TextureFormat::BC6H_UF16` and `RHIFormat::BC6HUf16`, backend mappings, 16-byte block metadata, and loader roundtrip tests. The encoder and bake production path are deferred; RGBA16F first per D4. This does not complete compression or add a `.uzlightmap` format.
 
 ### 1.3 Lightmap Rendering
 - [ ] 1.3.1 Create `LightmapPass` or extend deferred lighting to sample lightmap when available.
@@ -53,7 +53,7 @@
 
 ### 2.3 Coverage
 - [ ] 2.3.1 Verify 95%+ coverage on all new C++ code.
-  - note: Phase A has passing CPU regression tests; percentage coverage was not measured.
+  - note: no new C++ in this lane.
 
 ## 3. Documentation
 - [ ] 3.1 Update `docs/specs/rendering/renderer.md` with lightmap baking pipeline.
@@ -63,8 +63,5 @@
 
 ## 4. Tail (mandatory — enforced by rulebook v5.3.0)
 - [ ] 4.1 Update or create documentation covering the implementation
-  - note: Phase A evidence is recorded externally; full feature documentation remains Phase E after D2-D5.
-- [x] 4.2 Write tests covering the new behavior — Phase A only.
-  - note: `test_lightmap_uv_stream.cpp` covers v2/v3 serialization, skinned compatibility, source UV1, malformed FBX mappings, opt-in generation and chart-split remapping.
-- [x] 4.3 Run tests and confirm they pass — Phase A only.
-  - note: full requested filter `-RuntimeViewportTest.*`: 8295 ran, 8282 passed, 13 existing platform/capability skips, 0 failed, exit 0; new suite 9/9 and existing xatlas suite 3/3.
+- [ ] 4.2 Write tests covering the new behavior
+- [ ] 4.3 Run tests and confirm they pass

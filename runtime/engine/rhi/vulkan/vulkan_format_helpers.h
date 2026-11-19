@@ -51,6 +51,7 @@ inline VkFormat ToVkFormat(RHIFormat format) {
         case RHIFormat::BC5Unorm:       return VK_FORMAT_BC5_UNORM_BLOCK;
         case RHIFormat::BC7Unorm:       return VK_FORMAT_BC7_UNORM_BLOCK;
         case RHIFormat::BC7Srgb:        return VK_FORMAT_BC7_SRGB_BLOCK;
+        case RHIFormat::BC6HUf16:       return VK_FORMAT_BC6H_UFLOAT_BLOCK;
         default:                        return VK_FORMAT_UNDEFINED;
     }
 }

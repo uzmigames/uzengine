@@ -184,6 +184,7 @@ namespace MetalPixelFormat {
     constexpr uint32_t kBC5_RGUnorm       = 142;
     constexpr uint32_t kBC7_RGBAUnorm     = 152;
     constexpr uint32_t kBC7_RGBAUnorm_sRGB = 153;
+    constexpr uint32_t kBC6H_RGBUfloat    = 151; ///< MTLPixelFormatBC6H_RGBUfloat
 } // namespace MetalPixelFormat
 
 /// Metal storage mode integer values (from MTLStorageMode enum).
@@ -270,6 +271,7 @@ namespace MetalPrimitiveType {
         case RHIFormat::BC5Unorm:        return MetalPixelFormat::kBC5_RGUnorm;
         case RHIFormat::BC7Unorm:        return MetalPixelFormat::kBC7_RGBAUnorm;
         case RHIFormat::BC7Srgb:         return MetalPixelFormat::kBC7_RGBAUnorm_sRGB;
+        case RHIFormat::BC6HUf16:        return MetalPixelFormat::kBC6H_RGBUfloat;
     }
     return MetalPixelFormat::kInvalid;
 }
