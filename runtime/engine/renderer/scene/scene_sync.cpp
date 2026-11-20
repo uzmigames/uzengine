@@ -453,6 +453,18 @@ void SceneRenderer::SyncWorldToDrawList(World* world, IVFS* vfs,
         bindTexFromPath(effAlbedoPath,    cmd.albedoSrvIndex,    cmd.albedoTexture);
         bindTexFromPath(effNormalPath,    cmd.normalSrvIndex,    cmd.normalTexture);
         bindTexFromPath(effEmissivePath,  cmd.emissiveSrvIndex,  cmd.emissiveTexture);
+        // OFF never loads an atlas or attaches lightmap data to a draw.
+        if (CVarRegistry::Get().GetInt("r.Lightmap", 0) > 0 && m_device->IsBindless()
+            && meshComp.lightmapped && !world->lightmapPath.empty()) {
+            const uint32_t atlas = LoadTexture(world->lightmapPath, vfs, cmdList, false);
+            if (atlas < m_textures.size() && m_textures[atlas].loadState == TextureLoadState::FullyLoaded) {
+                cmd.lightmapSrvIndex = m_textures[atlas].srvIndex;
+                cmd.lightmapScaleX = meshComp.lightmapScaleX;
+                cmd.lightmapScaleY = meshComp.lightmapScaleY;
+                cmd.lightmapBiasX = meshComp.lightmapBiasX;
+                cmd.lightmapBiasY = meshComp.lightmapBiasY;
+            }
+        }
 
         // Blend mode — bits[0:1] of materialFlags.
         // 0=Opaque, 1=Masked, 2=Translucent, 3=Additive.

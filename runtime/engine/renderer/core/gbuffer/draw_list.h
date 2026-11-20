@@ -164,6 +164,18 @@ struct DrawCommand {
     /// Default: Movable (fully dynamic, backward compatible).
     EMobility mobility = EMobility::Movable;
 
+    // ── Baked lightmap (r.Lightmap, phase2_baked-lightmap-gi Phase C) ───────────────────
+    /// Bindless SRV of the lightmap atlas this draw samples; 0 = not lightmapped (the GBuffer pass's
+    /// lightmap sub-pass skips the command). scene_sync sets it only while r.Lightmap >= 1, the
+    /// entity's `mesh.lightmapped` flag is enabled and the atlas has finished loading.
+    /// The optional pass also requires the mesh's UV1 side stream.
+    uint32_t lightmapSrvIndex = 0;
+    /// This instance's atlas rect (D5: per-instance scale/bias in .uzscene): atlasUV = uv1 * scale + bias.
+    float lightmapScaleX = 1.0f;
+    float lightmapScaleY = 1.0f;
+    float lightmapBiasX  = 0.0f;
+    float lightmapBiasY  = 0.0f;
+
     /// Texture handles for SM5 (non-bindless) SetFragmentTexture binding.
     /// These are ignored on SM6.6 bindless where SRV indices are used directly.
     RHITextureHandle albedoTexture;

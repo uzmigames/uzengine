@@ -71,6 +71,7 @@ void World::Clear() {
     UZ_LOG(ECS, Info, "World::Clear: destroying {} entities", count);
 
     registry_.clear();
+    lightmapPath.clear();
     // Don't clear generations_ — keep generation history so stale handles stay invalid
 }
 

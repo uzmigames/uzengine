@@ -232,6 +232,7 @@ ALIASES = {
         '_t3': 'metallicIndex', '_t4': 'aoIndex', '_n': 'normalIndex', '_r': 'roughnessIndex',
         '_m': 'metallicIndex', '_a': 'aoIndex', '_pad': 'emissiveIndex',
         'glassThickness': 'displacementScale', 'sceneColorSrvIndex': 'heightmapSrvIndex',
+        '_lightmapMaterialPad': 'emissiveColorR',
     },
 }
 
@@ -271,6 +272,9 @@ for shader in ('gbuffer/gbuffer_ps.hlsl', 'gbuffer/mesh_vs.hlsl', 'gbuffer/mesh_
                'gbuffer/translucent_ps.hlsl', 'lighting/shadow_depth_vs.hlsl', 'lighting/probe_capture_ps.hlsl'):
     TIER_A.append(layout_entry(shader, 'PerObjectCB', PARAMS + 'constant_buffers.h',
                                before='gbuffer_ps.perobject.before.hlsl' if shader == 'gbuffer/gbuffer_ps.hlsl' else None))
+for shader in ('gbuffer/gbuffer_ps.hlsl', 'gbuffer/mesh_vs.hlsl'):
+    TIER_A.append(layout_entry(shader, 'PerObjectCB', PARAMS + 'constant_buffers.h',
+                               defines=('-D', 'UZ_LIGHTMAP=1', '-D', 'UZ_BINDLESS=1')))
 TIER_A += [
     layout_entry('denoising/rough_specular_common.hlsli', 'RoughSpecularConfig',
                  PASSES + 'gi/rough_specular_reconstruction.cpp'),
@@ -697,7 +701,7 @@ def cpp_offsets(header_path: str, struct: str, fields: list[str], workdir: str,
     src = os.path.join(workdir, f'{struct}_offsets.cpp')
     exe = os.path.join(workdir, f'{struct}_offsets.exe')
     open(src, 'w', encoding='utf-8').write(body)
-    r = subprocess.run(['zig', 'c++', '-std=c++17', src, '-o', exe], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([os.environ.get('ZIG', 'zig'), 'c++', '-std=c++17', src, '-o', exe], capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         raise SystemExit(f'cannot compile the C++ side of {struct}:\n{r.stderr[-2000:]}')
     out = subprocess.run([exe], capture_output=True, text=True, timeout=10).stdout

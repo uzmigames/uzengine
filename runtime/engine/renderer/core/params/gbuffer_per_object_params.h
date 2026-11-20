@@ -1,9 +1,9 @@
 /// UzEngine GBuffer Per-Object Shader Parameters — metadata-annotated PerObjectCB.
 ///
 /// `GBufferPerObjectParams` mirrors the scalar layout of `PerObjectCB` byte-for-byte
-/// (first 256 bytes are identical), then appends RHI resource handles for material
+/// (all 512 bytes are identical), then appends RHI resource handles for material
 /// textures. The `ShaderParameterBinder` uses the metadata to:
-/// 1. Copy the 256-byte scalar section to the CB ring.
+/// 1. Copy the stock 256-byte prefix, or all 512 bytes for the lightmap permutation.
 /// 2. Bind material textures at register slots t0-t4 (SM5 fallback path).
 ///
 /// # Migration Strategy
@@ -42,7 +42,7 @@ namespace uz {
 /// Per-object shader parameters with metadata for automatic CB upload and
 /// material texture binding.
 ///
-/// The scalar section (bytes 0-255) is byte-identical to `PerObjectCB`.
+/// The scalar section (bytes 0-511) is byte-identical to `PerObjectCB`.
 /// Resource handles are appended after the scalar section and are NOT
 /// copied to the GPU constant buffer — they are bound via SRV descriptors.
 ///
@@ -71,13 +71,16 @@ namespace uz {
 /// 220      4      opacity (float)
 /// 224      28     displacementScale..pomSelfShadow (POM disabled by default)
 /// 252      4      materialFlags (uint32_t)
-/// ─── 256 bytes (CB boundary) ───
-/// 256      8      albedoTexture (RHITextureHandle, NOT in CB)
-/// 264      8      normalTexture (RHITextureHandle, NOT in CB)
-/// 272      8      roughnessTexture (RHITextureHandle, NOT in CB)
-/// 280      8      metallicTexture (RHITextureHandle, NOT in CB)
-/// 288      8      aoTexture (RHITextureHandle, NOT in CB)
-/// 296      8      emissiveTexture (RHITextureHandle, NOT in CB)
+/// 256      16     lightmapScaleBias (optional)
+/// 272      4      lightmapAtlasIndex (optional)
+/// 276      236    lightmap tail alignment padding
+/// ─── 512 bytes (CB boundary) ───
+/// 512      8      albedoTexture (RHITextureHandle, NOT in CB)
+/// 520      8      normalTexture (RHITextureHandle, NOT in CB)
+/// 528      8      roughnessTexture (RHITextureHandle, NOT in CB)
+/// 536      8      metallicTexture (RHITextureHandle, NOT in CB)
+/// 544      8      aoTexture (RHITextureHandle, NOT in CB)
+/// 552      8      emissiveTexture (RHITextureHandle, NOT in CB)
 /// ```
 struct GBufferPerObjectParams : PerObjectCB {
     // The shared POM defaults are uploaded too; displacementScale = 0 keeps POM off.
@@ -102,14 +105,14 @@ struct GBufferPerObjectParams : PerObjectCB {
     /// # Returns
     /// Reference to a static `ShaderParameterMetadata` instance.
     /// Valid for the lifetime of the program.
-    static const ShaderParameterMetadata& GetMetadata();
+    static const ShaderParameterMetadata& GetMetadata(bool lightmap = false);
 };
 
 // Verify scalar section matches PerObjectCB exactly
 static_assert(std::is_standard_layout_v<PerObjectCB>);
 static_assert(offsetof(GBufferPerObjectParams, albedoTexture) == sizeof(PerObjectCB));
-static_assert(offsetof(GBufferPerObjectParams, albedoTexture) == 256,
-              "GBufferPerObjectParams resource section must start at byte 256 "
+static_assert(offsetof(GBufferPerObjectParams, albedoTexture) == 512,
+              "GBufferPerObjectParams resource section must start at byte 512 "
               "(after PerObjectCB-compatible scalar section)");
 
 } // namespace uz

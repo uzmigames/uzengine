@@ -33,6 +33,9 @@
 ///   Best for albedo with alpha, or any texture needing maximum quality.
 /// - **BC6H_UF16**: 16 bytes per 4x4 block. Unsigned floating-point HDR RGB.
 ///   Always linear. Pre-encoded payloads only; no encoder is provided.
+/// - **RGBA16F**: 8 bytes/pixel (R16G16B16A16_FLOAT), uncompressed HDR. Always
+///   linear. The baked-lightmap atlas format before BC6H encoding exists
+///   (phase2_baked-lightmap-gi D4: "RGBA16F first").
 ///
 /// For block-compressed formats, mip dimensions are rounded up to 4x4 block
 /// boundaries when computing data size: `ceil(width/4) * ceil(height/4) * blockSize`.
@@ -57,7 +60,7 @@
 /// 4. `flags == 0`.
 /// 5. `width > 0` and `height > 0`.
 /// 6. `mipCount >= 1` and `mipCount <= floor(log2(max(width,height))) + 1`.
-/// 7. `format` is a valid `TextureFormat` enum value (0..6).
+/// 7. `format` is a valid `TextureFormat` enum value (0..7).
 /// 8. File size >= 64 + mipCount * 24 (mip descriptors fit).
 /// 9. For each mip: `offset + size <= fileSize`.
 /// 10. For block-compressed formats: dimensions are valid for the block size.
@@ -123,6 +126,7 @@ enum class TextureFormat : uint32_t {
     BC7                = 4, ///< 16 bytes per 4x4 block. High-quality RGBA. Best when max quality is needed.
     BC4                = 5, ///< 8 bytes per 4x4 block. Single channel. Best for roughness/metallic/AO.
     BC6H_UF16          = 6, ///< 16 bytes per 4x4 block. Unsigned floating-point HDR RGB, always linear.
+    Uncompressed_RGBA16F = 7, ///< 8 bytes/pixel (R16G16B16A16_FLOAT), uncompressed HDR, always linear. Maps to DXGI_FORMAT_R16G16B16A16_FLOAT.
 };
 
 /// Flag bits for UzTextureHeader::flags.
@@ -145,6 +149,8 @@ static constexpr uint32_t kUzTextureFlag_sRGB = 0x1; ///< Bit 0: texture data is
             return RHIFormat::BC4Unorm; // BC4 is always linear (single channel)
         case TextureFormat::BC6H_UF16:
             return RHIFormat::BC6HUf16; // HDR is always linear; no sRGB variant
+        case TextureFormat::Uncompressed_RGBA16F:
+            return RHIFormat::RGBA16Float; // HDR is always linear; no sRGB variant
         default:
             return RHIFormat::Unknown;
     }
@@ -169,7 +175,7 @@ static constexpr uint32_t kUzTextureFlag_sRGB = 0x1; ///< Bit 0: texture data is
 /// 0x08    4     width          base mip width (> 0)
 /// 0x0C    4     height         base mip height (> 0)
 /// 0x10    4     mipCount       [1, floor(log2(max(w,h)))+1]
-/// 0x14    4     format         TextureFormat enum (0..6)
+/// 0x14    4     format         TextureFormat enum (0..7)
 /// 0x18    4     flags          reserved, must be 0
 /// 0x1C    36    reserved[9]    must be all zeros
 /// ```
@@ -179,7 +185,7 @@ struct UzTextureHeader {
     uint32_t width = 0;                     ///< Base mip width in pixels. Must be > 0.
     uint32_t height = 0;                    ///< Base mip height in pixels. Must be > 0.
     uint32_t mipCount = 0;                  ///< Number of mip levels. Must be >= 1. Max = floor(log2(max(width,height))) + 1.
-    uint32_t format = 0;                    ///< `TextureFormat` cast to uint32. Valid range: 0..6.
+    uint32_t format = 0;                    ///< `TextureFormat` cast to uint32. Valid range: 0..7.
     uint32_t flags = 0;                     ///< Bit 0: sRGB (1=sRGB, 0=linear). Bit 1: reserved (cubemap). Bits 2-31: reserved, must be 0.
     uint32_t reserved[9] = {};              ///< Reserved for future use, must be all zeros.
 };
@@ -247,7 +253,7 @@ static_assert(sizeof(UzTextureMipLevel) == 24, "UzTextureMipLevel must be exactl
 
 /// Computes the exact byte size of one mip level of `format` at `width` x `height`.
 ///
-/// RGBA8: `width * height * 4`. Block-compressed formats:
+/// RGBA8: `width * height * 4`; RGBA16F: `width * height * 8`. Block-compressed formats:
 /// `ceil(width/4) * ceil(height/4) * blockSize` (8 for BC1/BC4, 16 for BC3/BC5/BC6H/BC7).
 ///
 /// # Arguments

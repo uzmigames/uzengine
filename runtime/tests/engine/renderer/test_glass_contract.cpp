@@ -14,7 +14,8 @@ using namespace uz;
 
 TEST(GlassContract, ReusedFieldsKeepConstantBufferLayout) {
     EXPECT_EQ(sizeof(PerFrameCB), 1024u);
-    EXPECT_EQ(sizeof(PerObjectCB), 256u);
+    EXPECT_EQ(sizeof(PerObjectCB), 512u);
+    EXPECT_EQ(offsetof(PerObjectCB, lightmapScaleBias), 256u);
     EXPECT_EQ(offsetof(PerObjectCB, displacementScale), 224u);
     EXPECT_EQ(offsetof(PerObjectCB, heightmapSrvIndex), 228u);
     EXPECT_EQ(offsetof(PerObjectCB, materialFlags), 252u);

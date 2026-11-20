@@ -65,6 +65,40 @@ protected:
     uz::World world_;
 };
 
+TEST_F(SceneLoaderTest, LightmapAtlasAndInstanceRectRoundtrip) {
+    const auto bytes = ToBytes(R"({"lightmapPath":"lightmaps/constant.uztexture","entities":[
+        {"name":"baked","components":{"mesh":{"asset":"meshes/quad.uzmesh",
+        "lightmapped":true,"lightmapScaleBias":[0.25,0.5,0.125,0.25]}}},
+        {"name":"dynamic","components":{"mesh":{"asset":"meshes/quad.uzmesh"}}}
+    ]})");
+    ASSERT_TRUE(uz::LoadSceneEx(world_, bytes, "lightmap").ok());
+    EXPECT_EQ(world_.lightmapPath, "lightmaps/constant.uztexture");
+    const auto saved = uz::SaveScene(world_);
+    uz::World restored;
+    ASSERT_TRUE(uz::LoadSceneEx(restored, saved, "lightmap-roundtrip").ok());
+    EXPECT_EQ(restored.lightmapPath, world_.lightmapPath);
+    auto view = restored.View<uz::StaticMeshComponent, uz::CName>();
+    ASSERT_EQ(ViewCount(view), 2u);
+    for (auto entity : view) {
+        const auto& mesh = view.get<uz::StaticMeshComponent>(entity);
+        if (mesh.lightmapped) {
+            EXPECT_FLOAT_EQ(mesh.lightmapScaleX, 0.25f);
+            EXPECT_FLOAT_EQ(mesh.lightmapScaleY, 0.5f);
+            EXPECT_FLOAT_EQ(mesh.lightmapBiasX, 0.125f);
+            EXPECT_FLOAT_EQ(mesh.lightmapBiasY, 0.25f);
+        } else {
+            EXPECT_FLOAT_EQ(mesh.lightmapScaleX, 1.0f);
+            EXPECT_FLOAT_EQ(mesh.lightmapScaleY, 1.0f);
+            EXPECT_FLOAT_EQ(mesh.lightmapBiasX, 0.0f);
+            EXPECT_FLOAT_EQ(mesh.lightmapBiasY, 0.0f);
+        }
+    }
+    ASSERT_FALSE(uz::LoadSceneEx(restored, ToBytes("{"), "invalid").ok());
+    EXPECT_EQ(restored.lightmapPath, world_.lightmapPath);
+    ASSERT_TRUE(uz::LoadSceneEx(restored, ToBytes(R"({"entities":[]})"), "empty").ok());
+    EXPECT_TRUE(restored.lightmapPath.empty());
+}
+
 TEST_F(SceneLoaderTest, LocalSoftShadowRadiusDefaultsToInheritWhenAbsent) {
     const auto bytes = ToBytes(R"({"entities":[
         {"components":{"light":{"type":"point"}}},

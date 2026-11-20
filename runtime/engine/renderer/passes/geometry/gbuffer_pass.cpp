@@ -38,12 +38,13 @@ void AddGBufferPass(rg::RgBuilder& builder, const GBufferPassDesc& desc)
 
     // Block B.4c: in depth-only mode this pass is the depth prepass (graph name "DepthPrepass");
     // with `keepDepth` the colour pass reuses the prepass's depth instead of clearing it.
-    builder.AddPass(desc.depthOnly ? "DepthPrepass" : "GBuffer", [desc](rg::RgPassBuilder& pb) {
+    builder.AddPass(desc.lightmapOnly ? "GBuffer_Lightmap" : desc.depthOnly ? "DepthPrepass" : "GBuffer", [desc](rg::RgPassBuilder& pb) {
         if (!desc.depthOnly) {
             pb.Write(desc.albedoTarget,   RHIResourceState::RenderTarget);
             pb.Write(desc.normalTarget,   RHIResourceState::RenderTarget);
             pb.Write(desc.positionTarget, RHIResourceState::RenderTarget);
             pb.Write(desc.emissiveTarget, RHIResourceState::RenderTarget);
+            if (desc.lightmapOnly) pb.Write(desc.lightmapTarget, RHIResourceState::RenderTarget);
         }
         pb.Write(desc.depthBuffer,    RHIResourceState::DepthStencilWrite);
 
@@ -59,10 +60,12 @@ void AddGBufferPass(rg::RgBuilder& builder, const GBufferPassDesc& desc)
 
                 // ── Clear render targets ─────────────────────────────────
                 constexpr float kClearBlack[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                cmd->ClearRenderTarget(albedo,    kClearBlack);
-                cmd->ClearRenderTarget(normal,    kClearBlack);
-                cmd->ClearRenderTarget(positionT, kClearBlack);
-                cmd->ClearRenderTarget(emissiveT, kClearBlack);
+                if (!desc.lightmapOnly) {
+                    cmd->ClearRenderTarget(albedo,    kClearBlack);
+                    cmd->ClearRenderTarget(normal,    kClearBlack);
+                    cmd->ClearRenderTarget(positionT, kClearBlack);
+                    cmd->ClearRenderTarget(emissiveT, kClearBlack);
+                }
 
                 // ── 4 color attachments + depth ──────────────────────────
                 passDesc.colorAttachmentCount = 4;
@@ -74,6 +77,13 @@ void AddGBufferPass(rg::RgBuilder& builder, const GBufferPassDesc& desc)
                 passDesc.colorAttachments[2].clear   = false;
                 passDesc.colorAttachments[3].texture = emissiveT;
                 passDesc.colorAttachments[3].clear   = false;
+                if (desc.lightmapOnly) {
+                    auto lightmap = res.GetTexture(desc.lightmapTarget);
+                    cmd->ClearRenderTarget(lightmap, kClearBlack);
+                    passDesc.colorAttachmentCount = 5;
+                    passDesc.colorAttachments[4].texture = lightmap;
+                    passDesc.colorAttachments[4].clear = false;
+                }
             } else {
                 passDesc.colorAttachmentCount = 0;   // depth prepass
             }
@@ -215,6 +225,8 @@ void AddGBufferPass(rg::RgBuilder& builder, const GBufferPassDesc& desc)
                 // PSO blends the albedo and writes no depth); the depth-only pass has no decals.
                 for (int drawPhase = 0; drawPhase < 2; ++drawPhase)
                 for (const auto& drawCmd : commands) {
+                    if (desc.lightmapOnly && (drawCmd.lightmapSrvIndex == 0
+                        || (drawCmd.materialFlags & 0x10u) != 0)) continue;
                     const bool meshDecal = (drawCmd.materialFlags & 0x10u) != 0u;
                     if (meshDecal != (drawPhase == 1)) {
                         continue;
@@ -236,6 +248,13 @@ void AddGBufferPass(rg::RgBuilder& builder, const GBufferPassDesc& desc)
                     if (!mesh.IsValid()) {
                         continue; // Guard: mesh not yet uploaded.
                     }
+                    if (desc.lightmapOnly) {
+                        if (mesh.lightmapUVSrvIndex == 0) continue;
+                        const GBufferLightmapRootConstants pushData{
+                            mesh.vbSrvIndex, (mesh.vertexStride == 32) ? 1u : 0u,
+                            mesh.colorSrvIndex, 0u, mesh.lightmapUVSrvIndex};
+                        cmd->SetRootConstants(kSlotRootConstants, reinterpret_cast<const uint32_t*>(&pushData), 5);
+                    }
 
                     // Block B.4c: the depth prepass writes standard opaque geometry only; masked and
                     // material-graph draws are not in it and test Greater (with writes) in the colour
@@ -255,7 +274,7 @@ void AddGBufferPass(rg::RgBuilder& builder, const GBufferPassDesc& desc)
                     // Rebind vertex/index buffers only when the mesh changes.
                     // The DrawList is sorted so same-mesh commands are consecutive.
                     if (drawCmd.meshId != lastBoundMeshId) {
-                        if (desc.bindless) {
+                        if (desc.bindless && !desc.lightmapOnly) {
                             // Shared mesh root layout: vb, packed, color, previous vb.
                             const uint32_t pushData[4] = {
                                 mesh.vbSrvIndex,
@@ -301,6 +320,9 @@ void AddGBufferPass(rg::RgBuilder& builder, const GBufferPassDesc& desc)
                         perObjParams.alphaClipThreshold   = drawCmd.alphaClipThreshold;
                         perObjParams.opacitySrvIndex     = drawCmd.opacitySrvIndex;
                         perObjParams.materialFlags       = drawCmd.materialFlags;
+                        perObjParams.lightmapScaleBias = {drawCmd.lightmapScaleX, drawCmd.lightmapScaleY,
+                                                          drawCmd.lightmapBiasX, drawCmd.lightmapBiasY};
+                        perObjParams.lightmapAtlasIndex = drawCmd.lightmapSrvIndex;
 
                         // Set texture handles with fallbacks for SM5 binding
                         perObjParams.albedoTexture    = drawCmd.albedoTexture.IsValid()    ? drawCmd.albedoTexture    : desc.fallbackWhite;
@@ -316,7 +338,7 @@ void AddGBufferPass(rg::RgBuilder& builder, const GBufferPassDesc& desc)
 
                         CBAllocation objAlloc = ShaderParameterBinder::Bind(
                             cmd, &perObjParams,
-                            GBufferPerObjectParams::GetMetadata(),
+                            GBufferPerObjectParams::GetMetadata(desc.lightmapOnly),
                             *desc.cbRingAllocator, kSlotPerObject,
                             desc.bindless);
                         if (objAlloc.cpuPtr == nullptr) {
@@ -357,17 +379,21 @@ void AddGBufferPass(rg::RgBuilder& builder, const GBufferPassDesc& desc)
                         perObject.alphaClipThreshold  = drawCmd.alphaClipThreshold;
                         perObject.opacitySrvIndex     = drawCmd.opacitySrvIndex;
                         perObject.materialFlags       = drawCmd.materialFlags;
+                        perObject.lightmapScaleBias = {drawCmd.lightmapScaleX, drawCmd.lightmapScaleY,
+                                                       drawCmd.lightmapBiasX, drawCmd.lightmapBiasY};
+                        perObject.lightmapAtlasIndex = drawCmd.lightmapSrvIndex;
 
-                        CBAllocation objAlloc = desc.cbAllocator->Allocate(sizeof(PerObjectCB));
+                        const uint32_t objectBytes = desc.lightmapOnly ? sizeof(PerObjectCB) : 256u;
+                        CBAllocation objAlloc = desc.cbAllocator->Allocate(objectBytes);
                         if (objAlloc.cpuPtr == nullptr) {
                             UZ_LOG(Renderer, Error,
                                    "GBufferPass: CB ring exhausted at draw command {}", drawCallCount);
                             break;
                         }
-                        std::memcpy(objAlloc.cpuPtr, &perObject, sizeof(PerObjectCB));
+                        std::memcpy(objAlloc.cpuPtr, &perObject, objectBytes);
 
                         cmd->SetRootCBV(kSlotPerObject, objAlloc.bufferHandle, objAlloc.offsetBytes,
-                                        objAlloc.cpuPtr, sizeof(PerObjectCB));
+                                        objAlloc.cpuPtr, objectBytes);
 
                         if (!desc.bindless && !desc.depthOnly) {
                             cmd->InvalidateDescriptorBlock();
@@ -387,7 +413,7 @@ void AddGBufferPass(rg::RgBuilder& builder, const GBufferPassDesc& desc)
                     // ── Material Graph PSO switch ─────────────────────────
                     // If this draw command has a material-graph-compiled PSO,
                     // switch to it and bind material params at b3.
-                    if (drawCmd.materialGraphPipeline.IsValid()) {
+                    if (drawCmd.materialGraphPipeline.IsValid() && !desc.lightmapOnly) {
                         cmd->SetPipeline(drawCmd.materialGraphPipeline);
 
                         // Upload materialParams CB at b3 — contains:
@@ -457,6 +483,16 @@ void AddGBufferPass(rg::RgBuilder& builder, const GBufferPassDesc& desc)
             }
         });
     });
+    if (!desc.depthOnly && !desc.lightmapOnly && desc.lightmapTarget.IsValid()
+        && desc.lightmapPipeline.IsValid()) {
+        auto lightmap = desc;
+        lightmap.lightmapOnly = true;
+        lightmap.keepDepth = true;
+        lightmap.instanced = false;
+        lightmap.pipeline = desc.lightmapPipeline;
+        lightmap.maskedPipeline = RHIPipelineHandle::Invalid();
+        AddGBufferPass(builder, lightmap);
+    }
 }
 
 } // namespace uz

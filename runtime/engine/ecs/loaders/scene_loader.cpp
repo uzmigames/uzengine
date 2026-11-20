@@ -527,6 +527,20 @@ void ParseMeshComponent(World& world,
     auto enttEntity = static_cast<entt::entity>(static_cast<uint32_t>(entity.id));
     auto& mesh = world.GetRegistry().emplace<StaticMeshComponent>(enttEntity);
     mesh.meshPath = asset;
+    mesh.lightmapped = ReadBool(comp, "lightmapped", false);
+    float scaleBias[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+    if (comp.contains("lightmapScaleBias")) {
+        const auto count = ReadFloatArray(comp, "lightmapScaleBias", scaleBias, 4, 0.0f);
+        if (count != 4) {
+            CountLoadWarning();
+            scaleBias[0] = scaleBias[1] = 1.0f;
+            scaleBias[2] = scaleBias[3] = 0.0f;
+        }
+    }
+    mesh.lightmapScaleX = scaleBias[0];
+    mesh.lightmapScaleY = scaleBias[1];
+    mesh.lightmapBiasX = scaleBias[2];
+    mesh.lightmapBiasY = scaleBias[3];
 
     // ── LOD mesh paths (LOD1..LOD7) ─────────────────────────────────────
     // Keys "lod1" through "lod7" map to lodMeshPaths[0..6].
@@ -1201,6 +1215,7 @@ SceneLoadResult LoadSceneEx(World& world,
         UZ_LOG(Scene, Info, "LoadScene: '{}': cvar override {} = {}", sourceName, name, value);
     }
     world.Clear();
+    world.lightmapPath = ReadString(root, "lightmapPath");
 
     for (const auto& entityJson : *entitiesIt) {
         result.entityCount += ProcessEntityJson(world, entityJson, sourceName);
@@ -1292,6 +1307,12 @@ nlohmann::json SerializeEntity(const World& world, entt::entity enttEntity) {
         if (!mesh->meshPath.empty()) {
             nlohmann::json meshJson;
             meshJson["asset"] = mesh->meshPath;
+            if (mesh->lightmapped || mesh->lightmapScaleX != 1.0f || mesh->lightmapScaleY != 1.0f
+                || mesh->lightmapBiasX != 0.0f || mesh->lightmapBiasY != 0.0f) {
+                meshJson["lightmapped"] = mesh->lightmapped;
+                meshJson["lightmapScaleBias"] = {mesh->lightmapScaleX, mesh->lightmapScaleY,
+                                                mesh->lightmapBiasX, mesh->lightmapBiasY};
+            }
 
             // ── Serialize LOD mesh paths (LOD1..LOD7) ───────────────────
             static constexpr const char* kLodKeys[] = {
@@ -1504,6 +1525,7 @@ std::vector<uint8_t> SaveScene(const World& world) {
     }
 
     root["entities"] = std::move(entities);
+    if (!world.lightmapPath.empty()) root["lightmapPath"] = world.lightmapPath;
 
     // Preserve any active scene CVar overrides so a load/save round-trip
     // does not drop the "cvars" section authored in the source .uzscene.

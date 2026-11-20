@@ -9,8 +9,24 @@
 
 #include <cstring>
 #include <vector>
+#include "../../fixtures/lightmap_constant.h"
 
 using namespace uz;
+
+TEST(UzTextureFormat, ConstantLightmapRGBA16FHandAuthoredFixture) {
+    const std::vector<uint8_t> blob(std::begin(kConstantLightmap), std::end(kConstantLightmap));
+    const auto result = ReadUzTexture(blob);
+    ASSERT_TRUE(result.success) << result.error;
+    EXPECT_EQ(result.file.header.format, static_cast<uint32_t>(TextureFormat::Uncompressed_RGBA16F));
+    EXPECT_EQ(result.file.header.flags, 0u);
+    EXPECT_EQ(TextureFormatToRHI(TextureFormat::Uncompressed_RGBA16F, true), RHIFormat::RGBA16Float);
+    ASSERT_EQ(result.file.mipData.size(), 1u);
+    ASSERT_EQ(result.file.mipData[0].size(), 32u);
+    const uint16_t pixel[4] = {0x3400, 0x3800, 0x3c00, 0x3c00};
+    for (size_t i = 0; i < 4; ++i)
+        EXPECT_EQ(std::memcmp(result.file.mipData[0].data() + i * sizeof(pixel), pixel, sizeof(pixel)), 0);
+    EXPECT_EQ(WriteUzTexture(result.file.header, result.file.mipData), blob);
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers

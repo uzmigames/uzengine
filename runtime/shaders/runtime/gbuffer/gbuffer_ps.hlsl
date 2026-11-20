@@ -12,6 +12,9 @@ struct PSInput {
     float3 positionWS : TEXCOORD1;
     noperspective float2 screenUV : TEXCOORD2;
     float4 color : COLOR0;
+#ifdef UZ_LIGHTMAP
+    float2 lightmapUV : TEXCOORD3;   // atlas UV from mesh_vs.hlsl (r.Lightmap permutation only)
+#endif
 };
 
 struct GBufferOutput {
@@ -19,11 +22,14 @@ struct GBufferOutput {
     float4 normalMatPbr : SV_Target1;
     float4 positionWS   : SV_Target2;
     float4 emissiveHDR  : SV_Target3;
-};
-
-#ifdef UZ_BINDLESS
-// no push constants needed by PS
+#ifdef UZ_LIGHTMAP
+    // RT4 (phase2_baked-lightmap-gi Phase C, D2-a): baked irradiance E/pi in scene-radiance units
+    // (albedo and the Lambert 1/pi excluded, like every other GI source the deferred pass reads) and
+    // the atlas alpha. Kept out of emissiveHDR: that would add the lightmap as emission (double
+    // counted with the indirect term) and leak it into the RT2 indirect-only split's complement.
+    float4 lightmapIrradiance : SV_Target4;
 #endif
+};
 
 cbuffer PerFrameCB : register(b1) {
     row_major float4x4 viewProj  : packoffset(c0);
@@ -74,6 +80,10 @@ cbuffer PerObjectCB : register(b2) {
     float    pomFadeEnd;
     float    pomSelfShadow;
     uint     materialFlags;
+#ifdef UZ_LIGHTMAP
+    float4 lightmapScaleBias;
+    uint lightmapAtlasIndex;
+#endif
 };
 
 #ifndef UZ_BINDLESS
@@ -350,5 +360,19 @@ GBufferOutput main(PSInput input) {
     output.normalMatPbr = float4(OctEncode(N), metallic, roughness);
     output.positionWS   = float4(input.positionWS, customW);
     output.emissiveHDR  = float4(emissive, packedAlpha);
+#ifdef UZ_LIGHTMAP
+    // Baked irradiance for the deferred pass. Bilinear, mip 0 (the atlas is authored at the
+    // lightmap's own texel density), clamped so a rect on the atlas border never wraps into its
+    // neighbour. Alpha 0 - the cleared target, or an atlas texel outside every chart - means "no
+    // baked lighting here": the deferred pass keeps its real-time indirect for that pixel.
+    output.lightmapIrradiance = float4(0.0, 0.0, 0.0, 0.0);
+#ifdef UZ_BINDLESS
+    if (lightmapAtlasIndex != 0) {
+        Texture2D<float4> lightmapAtlas = ResourceDescriptorHeap[lightmapAtlasIndex];
+        float4 baked = lightmapAtlas.SampleLevel(clampSampler, input.lightmapUV, 0);
+        output.lightmapIrradiance = float4(max(baked.rgb, 0.0), saturate(baked.a));
+    }
+#endif
+#endif
     return output;
 }

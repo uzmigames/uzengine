@@ -53,6 +53,10 @@ struct GBufferIndices {
 #ifdef UZ_SHADOW_DENOISE
     uint sunShadowSrvIdx;      ///< r.Shadows.SoftPCSS.Denoise: this frame's denoised sun visibility (R32F).
 #endif
+#ifdef UZ_LIGHTMAP
+    uint lightmapSrvIdx;       ///< r.Lightmap: the GBuffer's baked-irradiance target (RT4, RGBA16F; a = coverage).
+    uint lightmapMode;         ///< 1 = baked replaces the real-time indirect diffuse where RT4.a > 0; 2 = lerp by RT4.a.
+#endif
 };
 ConstantBuffer<GBufferIndices> gBufIndices : register(b0);
 #else
@@ -1760,6 +1764,30 @@ LightingOutput main(FSInput input) {
         }
 #endif
 
+        // ── Baked lightmap (r.Lightmap, phase2_baked-lightmap-gi Phase C) ──
+        // RT4 holds the irradiance the UZ_LIGHTMAP GBuffer permutation sampled from the atlas at the
+        // mesh's UV1 (E/pi, the same units as `diffuseIrradiance`) and the atlas alpha. Where the
+        // alpha is non-zero the baked value is the pixel's ONE indirect diffuse source - it replaces
+        // the cascade / SSGI / Brixelizer result above (mode 1), or is blended in by the alpha
+        // (mode 2); the two are never summed. The dielectric energy term and the AO below apply to
+        // it exactly as to every other GI source; the specular indirect is untouched.
+#if defined(UZ_BINDLESS) && defined(UZ_LIGHTMAP)
+        {
+            Texture2D<float4> lightmapTex = ResourceDescriptorHeap[gBufIndices.lightmapSrvIdx];
+            const float4 baked = lightmapTex.Load(int3(px, 0));
+            if (baked.a > 0.0) {
+                const float3 bakedIrradiance = max(baked.rgb, 0.0);
+                const float  bakedWeight = (gBufIndices.lightmapMode >= 2u) ? saturate(baked.a) : 1.0;
+                const float3 bakedDiffuseAmbient = (1.0 - metallic) * bakedIrradiance * baseColor
+                                                 * (1.0 - totalScatterDielectric);
+                diffuseAmbient = lerp(diffuseAmbient, bakedDiffuseAmbient, bakedWeight);
+                dbgIrradiance  = lerp(dbgIrradiance, bakedIrradiance, bakedWeight);
+                dbgGiSource    = 5u;
+                dbgPath |= 512u;
+            }
+        }
+#endif
+
         // Single combine for every material. The old chrome special case
         // (`metallic > 0.95 && roughness < 0.1` bypassing DFG, multi-scatter and
         // specular occlusion) existed to hide a warm ring artifact that came from
@@ -1902,8 +1930,8 @@ LightingOutput main(FSInput input) {
     // Modes: 1 direct (Lo), 2 indirect (ambient), 3 GI irradiance chosen by
     // the cascade (pre-albedo, pre-AO), 4 the SSGI / SDF-gather texture as the
     // pass consumed it, 5 AO, 6 GI source map (green DDGI, blue RC, yellow LPV,
-    // magenta SDF world gather, red sky-SH fallback). The mode arrives as a root constant, so the SM5
-    // path (no GBufferIndices block) always renders mode 0.
+    // magenta SDF world gather, cyan baked lightmap, red sky-SH fallback). The mode arrives as a root
+    // constant, so the SM5 path (no GBufferIndices block) always renders mode 0.
 #ifdef UZ_BINDLESS
     const uint lightingDebugMode = gBufIndices.lightingDebugMode;
 #else
@@ -1916,11 +1944,15 @@ LightingOutput main(FSInput input) {
         else if (lightingDebugMode == 4u) color = dbgSsgiConsumed;
         else if (lightingDebugMode == 5u) color = float3(ao, ao, ao);
         else if (lightingDebugMode == 6u) {
-            // GI source map: green=DDGI, blue=RC, yellow=LPV, magenta=SDF gather, red=sky-SH.
+            // GI source map: green=DDGI, blue=RC, yellow=LPV, magenta=SDF gather, cyan=baked lightmap,
+            // red=sky-SH.
             if      (dbgGiSource == 1u) color = float3(0, 1, 0);
             else if (dbgGiSource == 2u) color = float3(0, 0, 1);
             else if (dbgGiSource == 3u) color = float3(1, 1, 0);
             else if (dbgGiSource == 4u) color = float3(1, 0, 1);
+#ifdef UZ_LIGHTMAP
+            else if (dbgGiSource == 5u) color = float3(0, 1, 1);
+#endif
             else                        color = float3(1, 0, 0);
         }
 

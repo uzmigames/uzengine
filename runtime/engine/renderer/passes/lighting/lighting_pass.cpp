@@ -41,6 +41,7 @@ void AddLightingPass(rg::RgBuilder& builder, const LightingPassDesc& desc)
         pb.Read(desc.depthGBuffer,    RHIResourceState::ShaderResource);
         pb.Read(desc.positionGBuffer, RHIResourceState::ShaderResource);
         pb.Read(desc.emissiveGBuffer, RHIResourceState::ShaderResource);
+        if (desc.lightmapResource.IsValid()) pb.Read(desc.lightmapResource, RHIResourceState::ShaderResource);
         if (desc.reflectionResource.IsValid()) pb.Read(desc.reflectionResource, RHIResourceState::ShaderResource);
         if (desc.clusterListResource.IsValid()) {
             pb.Read(desc.clusterListResource, RHIResourceState::ShaderResource);
@@ -161,7 +162,7 @@ void AddLightingPass(rg::RgBuilder& builder, const LightingPassDesc& desc)
             if (desc.bindless) {
                 // SM6.6: push descriptor indices for G-Buffer SRVs.
                 // Must match GBufferIndices in deferred_lighting_ps.hlsl.
-                uint32_t indices[12] = {
+                uint32_t indices[14] = {
                     desc.albedoSrvIndex,
                     desc.normalSrvIndex,
                     desc.depthSrvIndex,
@@ -179,6 +180,10 @@ void AddLightingPass(rg::RgBuilder& builder, const LightingPassDesc& desc)
                 uint32_t count = desc.cloudShadowCascadeCount != 0 ? 11u : 9u;
                 // r.Shadows.SoftPCSS.Denoise: GBufferIndices::sunShadowSrvIdx follows the fields above.
                 if (desc.sunShadowSrvIndex != UINT32_MAX) indices[count++] = desc.sunShadowSrvIndex;
+                if (desc.lightmapMode != 0) {
+                    indices[count++] = desc.lightmapSrvIndex;
+                    indices[count++] = desc.lightmapMode;
+                }
                 cmd->SetRootConstants(kSlotRootConstants, indices, count);
             } else {
                 // SM5: bind G-Buffer textures directly at fragment texture slots t0-t4, t10.

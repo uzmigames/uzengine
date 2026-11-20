@@ -97,6 +97,8 @@ struct FrameContext {
     float            renderWidth = 0.f;      ///< Internal render resolution width (screen percentage applied).
     float            renderHeight = 0.f;     ///< Internal render resolution height (screen percentage applied).
     bool             bindless = false;
+    uint32_t         lightmapMode = 0;
+    rg::RgResourceId  lightmapRes;
 
     // ── Scene update flags (aggregated component dirty state) ─────
     SceneUpdateFlags updateFlags{};

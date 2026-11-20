@@ -233,6 +233,13 @@
     RHIPipelineHandle m_shadowDepthLinear         = RHIPipelineHandle::Invalid();
     RHIPipelineHandle m_shadowDepthLinearBindless = RHIPipelineHandle::Invalid();
     RHIPipelineHandle m_gbufferInstanced      = RHIPipelineHandle::Invalid();
+    /// r.Lightmap (phase2_baked-lightmap-gi Phase C): mesh_vs + gbuffer_ps with UZ_LIGHTMAP=1, the
+    /// four GBuffer targets plus RT4, depth Equal / no write. Built on first use; a failed compile is
+    /// logged once and the feature stays off (the stock pipelines never see the define).
+    RHIShaderHandle   m_lightmapMeshVS          = RHIShaderHandle::Invalid();
+    RHIShaderHandle   m_lightmapGBufferPS       = RHIShaderHandle::Invalid();
+    RHIPipelineHandle m_gbufferLightmap         = RHIPipelineHandle::Invalid();
+    bool              m_gbufferLightmapFailed   = false;
     RHIPipelineHandle m_gbufferDepthOnly[2]   = {RHIPipelineHandle::Invalid(), RHIPipelineHandle::Invalid()}; ///< [bindless] block B.4c
     RHIPipelineHandle m_gbufferEqual[2]       = {RHIPipelineHandle::Invalid(), RHIPipelineHandle::Invalid()}; ///< [bindless] block B.4c
     RHIPipelineHandle m_shadowDepthInstanced  = RHIPipelineHandle::Invalid();

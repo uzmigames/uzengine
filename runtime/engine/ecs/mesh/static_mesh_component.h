@@ -73,6 +73,12 @@ public:
     /// When non-empty, `SceneRenderer::SyncWorldToDrawList()` will lazy-load
     /// the mesh on first encounter and set `meshId` + `meshLoaded`.
     std::string meshPath;
+    /// Static instance with authored UV1 and atlas allocation (D5).
+    bool lightmapped = false;
+    float lightmapScaleX = 1.0f;
+    float lightmapScaleY = 1.0f;
+    float lightmapBiasX = 0.0f;
+    float lightmapBiasY = 0.0f;
 
     /// Set to `true` by `SceneRenderer` after the mesh has been uploaded to the GPU.
     bool meshLoaded = false;

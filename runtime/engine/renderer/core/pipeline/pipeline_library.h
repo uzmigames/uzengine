@@ -284,6 +284,17 @@ public:
     /// Valid `RHIPipelineHandle` on success, invalid handle on failure (error logged).
     [[nodiscard]] RHIPipelineHandle GetGBufferInstanced();
 
+    /// Returns the baked-lightmap G-Buffer pipeline (mesh_vs + gbuffer_ps, both with UZ_LIGHTMAP=1;
+    /// the four GBuffer targets plus RT4 baked irradiance, RGBA16Float; depth `Equal`, no depth
+    /// write; no culling). r.Lightmap >= 1 only: the GBuffer pass re-draws its lightmapped commands
+    /// with it after the opaque pass, so only the visible surface of each lightmapped mesh writes
+    /// RT4 whatever the draw order. SM6.6 bindless only (UV1 is a bindless side stream).
+    ///
+    /// # Returns
+    /// Valid `RHIPipelineHandle` on success, invalid handle on failure (error logged once; the
+    /// feature then stays off and the render is the stock one).
+    [[nodiscard]] RHIPipelineHandle GetGBufferLightmap();
+
     /// Returns the instanced shadow depth pipeline (shadow_depth_vs+UZ_INSTANCED, depth-only).
     ///
     /// Uses `DrawIndexedInstanced` with per-instance world matrices read from a

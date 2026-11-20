@@ -29,6 +29,7 @@
 #include <entt/entt.hpp>
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 UZ_DECLARE_LOG_CATEGORY(ECS);
@@ -59,6 +60,8 @@ namespace uz {
 /// ```
 class World {
 public:
+    /// Scene-wide baked atlas, VFS-relative. Empty scenes have no atlas.
+    std::string lightmapPath;
     World() = default;
     ~World() = default;
 

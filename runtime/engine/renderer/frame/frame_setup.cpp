@@ -43,6 +43,8 @@
 
 // ── CVars ────────────────────────────────────────────────────────────────
 // CVars consumed by PerFrameCB population live in frame_constants.cpp.
+static auto* cv_Lightmap = UZ_CVAR_INT("r.Lightmap", 0,
+    "Baked lightmap indirect diffuse: 0=off, 1=replace, 2=blend by atlas coverage", 0, 2);
 // CVars below are used by the main SetupFrameData orchestration and ApplyCVars.
 // TAA disabled (jitter trembling bug). No anti-aliasing until fixed.
 static auto* cv_TAA                = UZ_CVAR_BOOL("r.TAA", false, "TAA anti-aliasing");
@@ -545,6 +547,19 @@ void SceneRenderer::SetupFrameData(FrameContext& ctx, rg::RgBuilder& rgBuilder) 
                ctx.frameIndex, ctx.temporal.matrixValid, TemporalResetName(ctx.temporal.matrixReason),
                ctx.temporal.contentValid, TemporalResetName(ctx.temporal.contentReason),
                ctx.taaReadIdx, ctx.taaWriteIdx);
+    }
+
+    // One gate owns allocation, geometry permutation selection and deferred consumption.
+    ctx.lightmapMode = ctx.bindless && m_renderPath == RenderPath::Deferred
+        ? static_cast<uint32_t>(cv_Lightmap->value) : 0u;
+    if (ctx.lightmapMode != 0) {
+        if (m_gbuffer.CreateLightmapTarget(m_device)) {
+            ctx.lightmapRes = rgBuilder.ImportTrackedTexture("GBuf_Lightmap", m_gbuffer.lightmap);
+        } else {
+            ctx.lightmapMode = 0;
+        }
+    } else {
+        m_gbuffer.DestroyLightmapTarget(m_device);
     }
 
     // ── Import render graph resources ──────────────────────────────────

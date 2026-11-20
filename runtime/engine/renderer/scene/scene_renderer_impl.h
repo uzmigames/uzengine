@@ -71,11 +71,12 @@
     /// r.Shadows.SoftPCSS.Denoise: the UZ_SHADOW_DENOISE permutations of the lighting pipelines above (slot bits:
     /// cloud ground shadows, rect lights, shaped lights, area-light shadows), built on first use
     /// (frame_lighting_pass.cpp); the stock pipelines stay byte-identical.
-    RHIShaderHandle   m_sunShadowDenoiseLightingPS[16];
-    RHIPipelineHandle m_sunShadowDenoiseLightingPipeline[16];
-    bool              m_sunShadowDenoisePipelineFailed[16] = {};
+    RHIShaderHandle   m_sunShadowDenoiseLightingPS[64];
+    RHIPipelineHandle m_sunShadowDenoiseLightingPipeline[64];
+    bool              m_sunShadowDenoisePipelineFailed[64] = {};
     RHIPipelineHandle EnsureSunShadowDenoiseLightingPipeline(bool cloudGroundShadows, bool rectLights,
-                                                             bool shapedLights, bool areaShadows);
+                                                             bool shapedLights, bool areaShadows,
+                                                             bool denoise, bool lightmap);
 
     // ── GBuffer + Shadow Atlas ─────────────────────────────────────────────
 

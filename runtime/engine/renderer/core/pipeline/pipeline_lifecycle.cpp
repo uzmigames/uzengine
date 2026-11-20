@@ -121,6 +121,7 @@ void PipelineLibrary::Shutdown() {
     destroyPipeline(m_probeCapture[0]);
     destroyPipeline(m_probeCapture[1]);
     destroyPipeline(m_gbufferInstanced);
+    destroyPipeline(m_gbufferLightmap);
     destroyPipeline(m_shadowDepthInstanced);
     destroyPipeline(m_skyAtmosphere);
     destroyPipeline(m_tonemap);
@@ -193,6 +194,8 @@ void PipelineLibrary::Shutdown() {
     destroyShader(m_debugViewPS);
     destroyShader(m_pathTracerPS);
     destroyShader(m_instancedMeshVS);
+    destroyShader(m_lightmapMeshVS);
+    destroyShader(m_lightmapGBufferPS);
     destroyShader(m_instancedShadowVS);
     destroyShader(m_shadowVS);
     destroyShader(m_skyAtmospherePS);

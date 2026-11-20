@@ -21,6 +21,7 @@ GBuffer::GBuffer(GBuffer&& other) noexcept
     , velocity(other.velocity)
     , positionWS(other.positionWS)
     , emissive(other.emissive)
+    , lightmap(other.lightmap)
     , albedoSRV(other.albedoSRV)
     , normalSRV(other.normalSRV)
     , albedoUAV(other.albedoUAV)
@@ -29,6 +30,7 @@ GBuffer::GBuffer(GBuffer&& other) noexcept
     , velocitySRV(other.velocitySRV)
     , positionWSSRV(other.positionWSSRV)
     , emissiveSRV(other.emissiveSRV)
+    , lightmapSRV(other.lightmapSRV)
     , width(other.width)
     , height(other.height)
 {
@@ -38,6 +40,7 @@ GBuffer::GBuffer(GBuffer&& other) noexcept
     other.velocity = RHITextureHandle::Invalid();
     other.positionWS = RHITextureHandle::Invalid();
     other.emissive = RHITextureHandle::Invalid();
+    other.lightmap = RHITextureHandle::Invalid();
     other.albedoSRV = UINT32_MAX;
     other.normalSRV = UINT32_MAX;
     other.albedoUAV = UINT32_MAX;
@@ -46,6 +49,7 @@ GBuffer::GBuffer(GBuffer&& other) noexcept
     other.velocitySRV = UINT32_MAX;
     other.positionWSSRV = UINT32_MAX;
     other.emissiveSRV = UINT32_MAX;
+    other.lightmapSRV = UINT32_MAX;
     other.width = 0;
     other.height = 0;
 }
@@ -58,6 +62,7 @@ GBuffer& GBuffer::operator=(GBuffer&& other) noexcept {
         velocity = other.velocity;
         positionWS = other.positionWS;
         emissive = other.emissive;
+        lightmap = other.lightmap;
         albedoSRV = other.albedoSRV;
         normalSRV = other.normalSRV;
         albedoUAV = other.albedoUAV;
@@ -66,6 +71,7 @@ GBuffer& GBuffer::operator=(GBuffer&& other) noexcept {
         velocitySRV = other.velocitySRV;
         positionWSSRV = other.positionWSSRV;
         emissiveSRV = other.emissiveSRV;
+        lightmapSRV = other.lightmapSRV;
         width = other.width;
         height = other.height;
 
@@ -75,6 +81,7 @@ GBuffer& GBuffer::operator=(GBuffer&& other) noexcept {
         other.velocity = RHITextureHandle::Invalid();
         other.positionWS = RHITextureHandle::Invalid();
         other.emissive = RHITextureHandle::Invalid();
+        other.lightmap = RHITextureHandle::Invalid();
         other.albedoSRV = UINT32_MAX;
         other.normalSRV = UINT32_MAX;
         other.albedoUAV = UINT32_MAX;
@@ -83,6 +90,7 @@ GBuffer& GBuffer::operator=(GBuffer&& other) noexcept {
         other.velocitySRV = UINT32_MAX;
         other.positionWSSRV = UINT32_MAX;
         other.emissiveSRV = UINT32_MAX;
+        other.lightmapSRV = UINT32_MAX;
         other.width = 0;
         other.height = 0;
     }
@@ -211,6 +219,38 @@ bool GBuffer::Resize(IRHIDevice* device, uint32_t newWidth, uint32_t newHeight) 
     return Create(device, newWidth, newHeight);
 }
 
+bool GBuffer::CreateLightmapTarget(IRHIDevice* device) {
+    if (lightmap.IsValid()) return true;
+    if (width == 0 || height == 0) return false;
+
+    // Baked irradiance (RGB) + atlas alpha (A): RGBA16Float, the emissive target's format. The
+    // deferred pass needs the alpha as the "this pixel has baked lighting" mask (R11G11B10F has no
+    // alpha and a 5-bit blue exponent), and the atlas itself is RGBA16F / BC6H, so no precision is
+    // lost between the sample and the read.
+    lightmap = device->CreateTexture(RHITextureDesc{
+        .width = width,
+        .height = height,
+        .depthOrArraySize = 1,
+        .mipLevels = 1,
+        .format = RHIFormat::RGBA16Float,
+        .usage = RHITextureUsage::RenderTarget | RHITextureUsage::ShaderResource,
+        .debugName = "GBuffer_Lightmap",
+    });
+    if (!lightmap.IsValid()) {
+        UZ_LOG(Renderer, Error, "GBuffer: lightmap target allocation failed ({}x{})", width, height);
+        return false;
+    }
+    lightmapSRV = device->GetTextureSRVIndex(lightmap);
+    UZ_LOG(Renderer, Info, "GBuffer: lightmap target created: {}x{} RGBA16F (r.Lightmap)", width, height);
+    return true;
+}
+
+void GBuffer::DestroyLightmapTarget(IRHIDevice* device) {
+    if (lightmap.IsValid()) { device->DestroyTexture(lightmap); }
+    lightmap    = RHITextureHandle::Invalid();
+    lightmapSRV = UINT32_MAX;
+}
+
 void GBuffer::Destroy(IRHIDevice* device) {
     if (albedo.IsValid())      { device->DestroyTexture(albedo); }
     if (normal.IsValid())      { device->DestroyTexture(normal); }
@@ -218,6 +258,7 @@ void GBuffer::Destroy(IRHIDevice* device) {
     if (velocity.IsValid())    { device->DestroyTexture(velocity); }
     if (positionWS.IsValid())  { device->DestroyTexture(positionWS); }
     if (emissive.IsValid())    { device->DestroyTexture(emissive); }
+    DestroyLightmapTarget(device);
 
     albedo     = RHITextureHandle::Invalid();
     normal     = RHITextureHandle::Invalid();
