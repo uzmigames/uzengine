@@ -230,6 +230,10 @@
     std::unique_ptr<RTManager> m_rtManager;          ///< BLAS/TLAS/SBT lifecycle, gated by r.RayTracing CVar.
     std::unique_ptr<RTUVTestPass> m_rtUVTestPass;    ///< RT UV gradient test pass (r.RayTracing.TestPass).
     std::unique_ptr<PipelinePathTracerPass> m_pipelinePathTracer; ///< Lazy, --path-trace only.
+    /// Offline lightmap bake (--bake-lightmaps, phase2_baked-lightmap-gi Phase D): created on the
+    /// first frame after RequestLightmapBake, traces with the path tracer's scene tables.
+    std::unique_ptr<LightmapBaker> m_lightmapBaker;
+    std::unique_ptr<LightmapBakeRequest> m_lightmapBakePending; ///< Request waiting for its first frame.
 
     // ── Auto-Exposure ──────────────────────────────────────────────────────
     std::unique_ptr<AutoExposure> m_autoExposure;   ///< GPU histogram-based eye adaptation.
@@ -1017,6 +1021,11 @@
     /// Registers lighting-related compute passes: GTAO, DFS, SSR, and the
     /// deferred lighting (or debug view) pass.
     void RegisterLightingPasses(rg::RgBuilder& rgBuilder, FrameContext& ctx);
+
+    /// Registers the lightmap baker's passes for this frame while a bake is pending or active
+    /// (frame_lighting.cpp). Independent of r.Lightmap: the bake produces the atlas, the CVar
+    /// consumes it.
+    void RegisterLightmapBakePasses(rg::RgBuilder& rgBuilder, FrameContext& ctx);
 
     // ── RegisterLightingPasses sub-helpers (frame_ao_passes.cpp, frame_gi_passes.cpp,
     //    frame_lighting_pass.cpp, frame_atmosphere_passes.cpp) ───────────────

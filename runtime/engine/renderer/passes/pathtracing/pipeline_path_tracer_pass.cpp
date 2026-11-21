@@ -492,29 +492,15 @@ bool PipelinePathTracerPass::Init(IRHIDevice* device) {
 #endif
 }
 
-bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hdr,
-        CBAllocation perFrame, RTManager& rt, IRHICommandList* buildCmd,
-        std::span<const DrawCommand> draws, std::span<const GPUMesh> meshes,
-        uint32_t envSrv, uint32_t frameIndex, uint32_t width, uint32_t height, World* world,
-        const Mat4& unjitteredViewProj, uint32_t sceneDirtyFlags,
-        const NrdInputs& denoiserGuides, IVFS* vfs) {
+// Shared with LightmapBaker (phase2_baked-lightmap-gi Phase D): the per-frame pass-private
+// material table (one entry per TLAS instance, TLASManager::Rebuild order), the directional
+// lights and the optional light BVH. The camera path tracer and the lightmap bake read the
+// same tables, so hit shading and light sampling cannot diverge between them.
+bool PipelinePathTracerPass::UploadSceneTables(RTManager& rt, IRHICommandList* buildCmd,
+        std::span<const DrawCommand> draws, std::span<const GPUMesh> meshes, World* world,
+        uint32_t frameIndex, uint32_t width, uint32_t height, PathSceneTables& out) {
     auto& p = *m_impl;
     if (!p.ready || !rt.IsEnabled()) return false;
-    if (p.readbackPending) {
-        p.device->WaitIdle();
-        auto* data = static_cast<const RestirReservoir*>(p.device->MapBuffer(p.readback));
-        if (data) {
-            for (uint32_t i = 0; i < 20; ++i)
-                UZ_LOG(Renderer, Info, "ReSTIR readback frame={} probe={} light={} M={} W={} sum={}",
-                    p.readbackFrame, i, data[i].sample.lightIndex, data[i].M, data[i].W, data[i].weightSum);
-            p.device->UnmapBuffer(p.readback);
-        }
-        p.readbackPending = false;
-        if (p.histogramPending) {
-            p.LogLightBVHHistogram();
-            p.histogramPending = false;
-        }
-    }
     std::vector<PipelinePathMaterial> entries;
     // Match TLASManager::Rebuild's order and inclusion rules, using its
     // cached BLAS manager rather than constructing another TLAS.
@@ -744,6 +730,55 @@ bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hd
     }
     p.device->UnmapBuffer(p.lights[slot]);
     const uint32_t lightSrv = p.device->GetBufferSRVIndex(p.lights[slot]);
+    out.instanceCount = instanceCount;
+    out.materialSrv = p.device->GetBufferSRVIndex(p.materials[slot]);
+    out.lightSrv = lightSrv;
+    out.lightCount = lightCount;
+    out.bvhConfigSrv = bvhConfigSrv;
+    out.histogramUav = histogramUav;
+    out.lightBVHEnabled = lightBVHEnabled;
+    out.bvhUniform = bvhUniform;
+    out.entries = std::move(entries);
+    out.directionalLights = std::move(directionalLights);
+    return true;
+}
+
+bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hdr,
+        CBAllocation perFrame, RTManager& rt, IRHICommandList* buildCmd,
+        std::span<const DrawCommand> draws, std::span<const GPUMesh> meshes,
+        uint32_t envSrv, uint32_t frameIndex, uint32_t width, uint32_t height, World* world,
+        const Mat4& unjitteredViewProj, uint32_t sceneDirtyFlags,
+        const NrdInputs& denoiserGuides, IVFS* vfs) {
+    auto& p = *m_impl;
+    if (!p.ready || !rt.IsEnabled()) return false;
+    if (p.readbackPending) {
+        p.device->WaitIdle();
+        auto* data = static_cast<const RestirReservoir*>(p.device->MapBuffer(p.readback));
+        if (data) {
+            for (uint32_t i = 0; i < 20; ++i)
+                UZ_LOG(Renderer, Info, "ReSTIR readback frame={} probe={} light={} M={} W={} sum={}",
+                    p.readbackFrame, i, data[i].sample.lightIndex, data[i].M, data[i].W, data[i].weightSum);
+            p.device->UnmapBuffer(p.readback);
+        }
+        p.readbackPending = false;
+        if (p.histogramPending) {
+            p.LogLightBVHHistogram();
+            p.histogramPending = false;
+        }
+    }
+    PathSceneTables tables;
+    if (!UploadSceneTables(rt, buildCmd, draws, meshes, world, frameIndex, width, height, tables)) return false;
+    auto& entries = tables.entries;
+    auto& directionalLights = tables.directionalLights;
+    const uint32_t instanceCount = tables.instanceCount;
+    const uint32_t slot = frameIndex % 3;
+    const uint32_t lightCount = tables.lightCount;
+    const uint32_t bvhConfigSrv = tables.bvhConfigSrv;
+    const uint32_t histogramUav = tables.histogramUav;
+    const bool lightBVHEnabled = tables.lightBVHEnabled;
+    const uint32_t bvhUniform = tables.bvhUniform;
+    const uint32_t lightSrv = tables.lightSrv;
+    void* mapped = nullptr;
 
     // Grid media: every enabled VolumeComponent (up to kMaxPathVolumes) becomes
     // one PathVolumeGridDesc. The density grid is resolved and uploaded the

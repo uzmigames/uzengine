@@ -430,6 +430,16 @@ TIER_B = [
     # Pass-private GI-ReSTIR block (b4): 8 DWORDs; the private DXR root stays 24.
     layout_entry('include/restir_gi.hlsli', 'RestirGIRoot',
                  PASSES + 'pathtracing/pipeline_path_tracer_pass.h'),
+    # Baked-lightmap offline baker roots (phase2_baked-lightmap-gi Phase D): the UV1-chart raster,
+    # DXR bake accumulate, texture-space denoise and seam-dilate dispatches. Each cbuffer mirrors a
+    # C++ root struct in lightmap_baker.h with a sizeof static_assert; offline tool, no frame-root growth.
+    *[layout_entry('pathtracing/' + shader + '.hlsl', struct,
+                   PASSES + 'pathtracing/lightmap_baker.h')
+      for shader, struct in (
+          ('lightmap_bake_raygen', 'LightmapBakeRoot'),
+          ('lightmap_raster_cs', 'LightmapRasterRoot'),
+          ('lightmap_denoise_cs', 'LightmapDenoiseRoot'),
+          ('lightmap_dilate_cs', 'LightmapDilateRoot'))],
     *[layout_entry(shader, 'VFXBillboardConstants', PASSES + 'vfx/particle_render_pass.h',
                    'ParticleBillboardIndices')
       for shader in ('vfx/particle_billboard_vs.hlsl', 'vfx/particle_billboard_ps.hlsl')],

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <memory>
 #include <span>
+#include <vector>
 
 namespace uz {
 class IRHIDevice;
@@ -197,6 +198,23 @@ struct PipelinePathDirectionalLight {
 };
 static_assert(sizeof(PipelinePathDirectionalLight) == 32);
 
+// The pass-private scene tables one frame slot holds after UploadSceneTables: the material
+// table (one entry per TLAS instance), the directional lights (entry 0's padding carries the
+// light-BVH config SRV + 1) and the light-BVH state. Shared by the camera path tracer and the
+// lightmap baker (phase2_baked-lightmap-gi Phase D), which traces with the same closest-hit.
+struct PathSceneTables {
+    std::vector<PipelinePathMaterial> entries;
+    std::vector<PipelinePathDirectionalLight> directionalLights;
+    uint32_t instanceCount = 0;
+    uint32_t materialSrv = UINT32_MAX;
+    uint32_t lightSrv = UINT32_MAX;
+    uint32_t lightCount = 0;
+    uint32_t bvhConfigSrv = 0;   ///< LightBVHConfig SRV + 1; 0 = no light BVH this frame.
+    uint32_t histogramUav = 0;   ///< r.ReSTIR.Readback diagnostic UAV + 1; 0 = none.
+    bool lightBVHEnabled = false;
+    uint32_t bvhUniform = 0;
+};
+
 class PipelinePathTracerPass {
 public:
     static constexpr uint32_t kRootDwords = sizeof(PipelinePathRoot) / sizeof(uint32_t);
@@ -205,6 +223,12 @@ public:
     PipelinePathTracerPass();
     ~PipelinePathTracerPass();
     bool Init(IRHIDevice* device);
+    /// Uploads this frame slot's material / light / light-BVH tables (TLASManager::Rebuild
+    /// order and inclusion rules). AddPass calls it first; the lightmap baker calls it to trace
+    /// the bake with the identical hit shading and light sampling.
+    bool UploadSceneTables(RTManager& rt, IRHICommandList* buildCmd, std::span<const DrawCommand> draws,
+                           std::span<const GPUMesh> meshes, World* world, uint32_t frameIndex,
+                           uint32_t width, uint32_t height, PathSceneTables& out);
     bool AddPass(rg::RgBuilder& builder, rg::RgResourceId hdr, CBAllocation perFrame,
                  RTManager& rt, IRHICommandList* buildCmd, std::span<const DrawCommand> draws,
                  std::span<const GPUMesh> meshes, uint32_t envSrv,
