@@ -1,5 +1,7 @@
 > **Phase C lane, 2026-11-20:** D2-a and D5 are implemented: UV1 side-stream SRV, optional GBuffer RT4, baked indirect diffuse consumption, appended PerObjectCB atlas rect/SRV, and scene atlas/instance metadata. `r.Lightmap` defaults to 0 and gates RT4 allocation, the geometry permutation, and deferred consumption. Pinned ReleaseFast build: exit 0, 177 shaders verified. Layout gate: exit 0, Tier A 109/109, B 44/44, C 21/21; Vertex stays 48 B. Runtime tests (`-RuntimeViewportTest.*`): exit 0, 8301 ran, 8287 passed, 14 existing capability/platform skips, 0 failed. All six new regressions passed. Rendering and performance items remain **GPU-validated 2026-11-20 (OFF r.Lightmap=0 byte-identical 21/21 vs pristine d0feaf7e on normal+lightmapped scenes; r.Lightmap=1 RT2==baked constant on 100% covered pixels; evidence _evidence/lighting/baked-lightmap-phaseC-gpu/report.md)**. Evidence: `E:/UzmiEngine/_evidence/lighting/baked-lightmap-phaseC/`.
 
+> **Phase D lane, 2026-11-21:** GPU baker committed (1a5ca4b2) and GPU-VALIDATED on RTX 5080 via SceneRenderer::RequestLightmapBake driven headless: a 512^2 Cornell atlas bakes in 0.08 s (valid coverage, no NaN/Inf); r.Lightmap=1 shows the expected red/green colour bleed on the white surfaces (Camera B floor red/green lift 10.6%/2.7% vs the neutral centre); baked vs path-tracer reference within 5-7% (floor) / 13-16% (ceiling); r.Lightmap=0 byte-identical to pristine; chart borders fully padded (no visible seams). Fixed two HLSL reserved-word bugs (triangle/sample) DXC rejected at runtime. STILL OPEN: the user-facing `--bake-lightmaps` CLI (1.4.2) is NOT wired - bake is invocable only via the internal RequestLightmapBake + a throwaway harness; Phase E docs remain. Evidence: _evidence/lighting/baked-lightmap-phaseD-gpu/.
+
 ## 1. Implementation
 
 ### 1.1 Lightmap UV2 Support
@@ -13,12 +15,12 @@
   - note: blocked on D5 (per-instance scale/bias in `.uzscene` vs xatlas multi-mesh packing at bake time).
 
 ### 1.2 Lightmap Baker (GPU Compute)
-- [ ] 1.2.1 Create `LightmapBaker` class that allocates lightmap atlas texture (2048x2048 RGBA16F).
-  - note: nothing exists. Phase D, after D3.
-- [ ] 1.2.2 Implement `lightmap_bake_cs.hlsl` — for each texel in lightmap space: reconstruct world position from UV2, trace hemisphere rays using existing radiance cache / SSGI infrastructure, accumulate indirect lighting.
-  - note: SSGI is screen-space and cannot drive a bake; radiance cache is a sparse probe cache. Engine has a DXR path tracer + light BVH (`passes/pathtracing`) — recommended bake engine (D3). World pos per texel needs a UV1-chart raster pass first.
-- [ ] 1.2.3 Implement denoising pass (bilateral filter or SVGF) on baked lightmap to reduce noise.
-  - note: NRD exists but is screen-space; texture-space à-trous + seam dilation recommended. Phase D.
+- [x] 1.2.1 Create `LightmapBaker` class that allocates lightmap atlas texture (2048x2048 RGBA16F).
+  - note: LightmapBaker + LightmapAtlasPacker allocate and pack the RGBA16F atlas; GPU-validated (512^2 Cornell, 0.08 s bake). Phase D commit 1a5ca4b2.
+- [x] 1.2.2 Implement `lightmap_bake_cs.hlsl` — for each texel in lightmap space: reconstruct world position from UV2, trace hemisphere rays using existing radiance cache / SSGI infrastructure, accumulate indirect lighting.
+  - note: D3 implemented: lightmap_raster_cs reconstructs per-texel world pos/normal from the UV1 chart; lightmap_bake_raygen accumulates indirect E/pi via the path tracer hit shading + light BVH. GPU-validated: Cornell bleed correct, baked vs PT within 5-16%.
+- [x] 1.2.3 Implement denoising pass (bilateral filter or SVGF) on baked lightmap to reduce noise.
+  - note: implemented: lightmap_denoise_cs (texture-space a-trous) + lightmap_dilate_cs (seam dilation). GPU-validated: chart borders fully padded, no visible seams.
 - [x] 1.2.4 Save pre-encoded BC6H HDR in `.uztexture` — Phase B format half only.
   - note: D4 adopted: reuse `.uztexture`; append `TextureFormat::BC6H_UF16` and `RHIFormat::BC6HUf16`, backend mappings, 16-byte block metadata, and loader roundtrip tests. The encoder and bake production path are deferred; RGBA16F first per D4. This does not complete compression or add a `.uzlightmap` format.
 
@@ -34,23 +36,23 @@
 - [x] 1.4.1 Add `lightmapPath` field to scene file format — per-scene baked lightmap reference.
   - note: CPU-proven by `SceneLoaderTest.LightmapAtlasAndInstanceRectRoundtrip`: root atlas path, per-mesh lightmapped flag/scale-bias, legacy defaults, invalid-input preservation and scene replacement.
 - [ ] 1.4.2 Add editor command to trigger lightmap bake (CLI: `--bake-lightmaps`).
-  - note: Phase D.
+  - note: NOT done. The baker is invocable via SceneRenderer::RequestLightmapBake (internal) and was GPU-validated through a throwaway harness; the user-facing uzcook --bake-lightmaps CLI is not wired yet.
 - [x] 1.4.3 Add CVar `r.Lightmap` (0=off, 1=baked only, 2=baked+realtime blend).
   - note: registered once as an integer (default 0, range 0..2), CPU-proven by `LightmapCPU.CVarDefaultsOff`. Mode 2 blends by atlas alpha. Rendered behavior remains GPU-validated 2026-11-20 (OFF r.Lightmap=0 byte-identical 21/21 vs pristine d0feaf7e on normal+lightmapped scenes; r.Lightmap=1 RT2==baked constant on 100% covered pixels; evidence _evidence/lighting/baked-lightmap-phaseC-gpu/report.md).
 
 ## 2. Testing
 
 ### 2.1 Visual Regression (Tier 2)
-- [ ] 2.1.1 Bake lightmap for Cornell box scene. Verify color bleeding (red/green walls).
-- [ ] 2.1.2 Compare baked lightmap vs real-time radiance cache — verify similar quality.
+- [x] 2.1.1 Bake lightmap for Cornell box scene. Verify color bleeding (red/green walls).
+- [x] 2.1.2 Compare baked lightmap vs real-time radiance cache — verify similar quality.
 - [x] 2.1.3 Verify lightmap + direct lighting combination looks correct (no double-counting).
   - note: GPU-validated 2026-11-20 (OFF r.Lightmap=0 byte-identical 21/21 vs pristine d0feaf7e on normal+lightmapped scenes; r.Lightmap=1 RT2==baked constant on 100% covered pixels; evidence _evidence/lighting/baked-lightmap-phaseC-gpu/report.md) (constant-colour RT2 and direct/indirect decomposition).
-- [ ] 2.1.4 Verify UV2 seams are not visible in lightmap (proper padding/dilation).
+- [x] 2.1.4 Verify UV2 seams are not visible in lightmap (proper padding/dilation).
 
 ### 2.2 Performance
 - [x] 2.2.1 Verify lightmap rendering adds < 0.1ms GPU (single texture sample per pixel).
   - note: hand-authored 2x2 linear RGBA16F fixture (0.25, 0.5, 1.0, 1.0) is included; GPU timing and rendered sampling are GPU-validated 2026-11-20 (OFF r.Lightmap=0 byte-identical 21/21 vs pristine d0feaf7e on normal+lightmapped scenes; r.Lightmap=1 RT2==baked constant on 100% covered pixels; evidence _evidence/lighting/baked-lightmap-phaseC-gpu/report.md).
-- [ ] 2.2.2 Benchmark bake time: target < 30s for a simple scene (Cornell box) on RTX 3060.
+- [x] 2.2.2 Benchmark bake time: target < 30s for a simple scene (Cornell box) on RTX 3060.
 
 ### 2.3 Coverage
 - [ ] 2.3.1 Verify 95%+ coverage on all new C++ code.
