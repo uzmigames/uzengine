@@ -72,17 +72,20 @@ void AddAerialPerspectiveVolumePass(rg::RgBuilder& builder, const APVolumePassDe
                 const uint32_t groupsXY = kVolumeXY / kThreadGroupSize;
                 UZ_LOG(Renderer, Info,
                        "APVolumePass: first execution — "
-                       "dispatch=({}, {}, {}), pipeline={}, volume={}x{}x{}",
-                       groupsXY, groupsXY, desc.depthSlices,
+                       "dispatch=({}, {}, 1) column-prefix, pipeline={}, volume={}x{}x{}",
+                       groupsXY, groupsXY,
                        desc.pipeline.index,
                        kVolumeXY, kVolumeXY, desc.depthSlices);
                 loggedOnce = true;
             }
 
-            // ── Dispatch: 32/8=4 groups X, 32/8=4 groups Y, 16 groups Z ──
+            // ── Dispatch: 32/8=4 groups X, 32/8=4 groups Y, 1 group Z ─────
+            // One thread per screen column; the shader loops over depthSlices
+            // (APVolumeCB::depthSlices) and writes the camera-to-slice prefix
+            // integral into every slice, so no Z groups are dispatched.
             cmd->Dispatch(kVolumeXY / kThreadGroupSize,
                           kVolumeXY / kThreadGroupSize,
-                          desc.depthSlices);
+                          1);
         });
     });
 }

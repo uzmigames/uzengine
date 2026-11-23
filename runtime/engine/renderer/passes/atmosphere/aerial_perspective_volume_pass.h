@@ -1,8 +1,9 @@
 /// UzEngine Aerial Perspective Volume Pass
 ///
 /// Registers a compute pass in the render graph that precomputes a 32x32x16
-/// RGBA16F 3D texture containing per-voxel inscattering (RGB) and mean
-/// transmittance (A) for the camera's aerial perspective.
+/// RGBA16F 3D texture containing, per voxel, the inscattering (RGB) and mean
+/// transmittance (A) integrated from the camera to that voxel's slice depth
+/// (camera-to-depth prefix integral, consumed as one sample by deferred lighting).
 ///
 /// @ref RenderCameraAerialPerspectiveVolumeCS
 /// @ref GetAerialPerspectiveLuminanceTransmittance
@@ -14,7 +15,8 @@
 /// - multiScatterLutDep as Read (ShaderResource state)
 ///
 /// # Dispatch
-/// [numthreads(8,8,1)], dispatch (4, 4, 16) = 32x32x16 total threads.
+/// [numthreads(8,8,1)], dispatch (4, 4, 1) = one thread per 32x32 screen column;
+/// the shader walks the depth slices in order and carries the running integral.
 
 #pragma once
 
@@ -67,7 +69,7 @@ struct APVolumeCB {
     float    sunDirX;                 ///< Sun direction X (normalised, toward sun).
     float    sunDirY;                 ///< Sun direction Y.
     float    sunDirZ;                 ///< Sun direction Z.
-    float    sunIntensity;            ///< Sun illuminance scalar.
+    float    sunIntensity;            ///< Legacy sun illuminance scalar (shader uses sunColorR/G/B).
     float    mieAnisotropy;           ///< HG anisotropy (0.8).
     float    rayleighScale;           ///< Artistic Rayleigh multiplier.
     float    mieScale;                ///< Artistic Mie multiplier.
@@ -75,10 +77,15 @@ struct APVolumeCB {
     uint32_t outputUavIdx;            ///< UAV index for output 3D texture.
     uint32_t depthSlices;             ///< Number of depth slices (16).
     float    totalDepthKm;            ///< Total depth range (100.0 km).
-    uint32_t multiScatterLutIdx;     ///< SRV index for multi-scattering LUT (32x32).
+    uint32_t multiScatterLutIdx;     ///< Unused (no pass writes a multi-scatter LUT, ATM-05). Always UINT32_MAX.
     uint32_t scatteringLut3DIdx;     ///< SRV index for Bruneton 3D scattering LUT. 0 = not available.
     float    muSMin;                 ///< Minimum sun zenith cosine for LUT parameterization. cos(102 deg).
-    float    _pad1[30] = {};          ///< Pad to 256 bytes total.
+    float    _pad0[2] = {};           ///< Align sunColor to a 16-byte row (HLSL float4).
+    float    sunColorR;               ///< Sun illuminance RGB, same value the sky pass uses (skySunColor).
+    float    sunColorG;
+    float    sunColorB;
+    float    sunColorA;               ///< Unused.
+    float    _pad1[24] = {};          ///< Pad to 256 bytes total.
 };
 
 static_assert(sizeof(APVolumeCB) == 256,
@@ -102,8 +109,8 @@ struct APVolumePassDesc {
 
 /// Registers the AP volume compute pass in the render graph.
 ///
-/// Dispatches [4, 4, 16] thread groups of [8, 8, 1] threads each,
-/// producing a 32x32x16 RGBA16F aerial perspective volume.
+/// Dispatches [4, 4, 1] thread groups of [8, 8, 1] threads each (one thread
+/// per screen column), producing a 32x32x16 RGBA16F aerial perspective volume.
 void AddAerialPerspectiveVolumePass(rg::RgBuilder& builder, const APVolumePassDesc& desc);
 
 } // namespace uz

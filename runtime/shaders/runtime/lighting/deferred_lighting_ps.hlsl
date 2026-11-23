@@ -1980,6 +1980,14 @@ LightingOutput main(FSInput input) {
         float w = sqrt(depthFraction);
 
         float4 ap = apVolume.SampleLevel(linearSampler, float3(screenUV, w), 0);
+        // Each texel holds the camera-to-slice-depth integral (aerial_perspective_volume_cs
+        // prefix march), so one sample is the whole path. Slice 0 is centred at
+        // totalDepthKm * (0.5/16)^2 = 97.7 m; the clamp sampler would give geometry nearer
+        // than that the full slice-0 haze, so fade the contribution in linearly over it
+        // (UE5 AerialPerspectiveStartDepth-style near weight).
+        float slice0DepthKm = totalDepthKm * (0.5 / 16.0) * (0.5 / 16.0);
+        float nearWeight = saturate(depthKm / slice0DepthKm);
+        ap = lerp(float4(0, 0, 0, 1), ap, nearWeight);
         // ap.rgb = inscattering (additive haze), ap.a = mean transmittance
         color = color * ap.a + ap.rgb;
         dbgPath |= 32u;

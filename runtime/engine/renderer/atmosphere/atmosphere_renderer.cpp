@@ -731,13 +731,22 @@ void AddAtmospherePasses(
             apCB.sunDirX            = sunDir.x;
             apCB.sunDirY            = sunDir.y;
             apCB.sunDirZ            = sunDir.z;
-            apCB.sunIntensity       = skyComp.sunIlluminance.x; // Use X as scalar (white sun)
+            apCB.sunIntensity       = skyComp.sunIlluminance.x; // legacy scalar; shader reads sunColorR/G/B
+            // ATM-06: the haze integrates with the same RGB sun the sky pass uses
+            // (sunIlluminance * light tint), not a white scalar.
+            apCB.sunColorR          = skySunColor.x;
+            apCB.sunColorG          = skySunColor.y;
+            apCB.sunColorB          = skySunColor.z;
+            apCB.sunColorA          = 0.0f;
             apCB.mieAnisotropy      = skyComp.mieAnisotropy;
             apCB.rayleighScale      = skyComp.rayleighScatteringScale;
             apCB.mieScale           = skyComp.mieScatteringScale;
             apCB.transmittanceLutIdx = ctx.transmittanceLutSrv;
             apCB.outputUavIdx       = ctx.apVolumeUav;
-            apCB.multiScatterLutIdx = ctx.multiScatterLutSrv;
+            // ATM-05: no pass writes the 32x32 MultiScatterLUT (the shaders were
+            // deleted), so it is never handed to the AP shader; the shader no longer
+            // samples it either. The field stays for the cbuffer layout.
+            apCB.multiScatterLutIdx = UINT32_MAX;
             apCB.depthSlices        = 16;
             apCB.totalDepthKm       = 100.0f;
 
@@ -769,6 +778,12 @@ void AddAtmospherePasses(
             apPassDesc.cbAlloc             = apAlloc;
             apPassDesc.depthSlices         = 16;
             AddAerialPerspectiveVolumePass(rgBuilder, apPassDesc);
+
+            // frame_constants gates perFrame.apVolumeSrvIndex on this flag (the
+            // deferred pass reads the previous frame's volume); without it the
+            // AP branch in deferred_lighting_ps never ran, even with
+            // r.AerialPerspective 1.
+            if (ctx.apVolumeFilled) *ctx.apVolumeFilled = true;
         }
 
         SkyAtmospherePassDesc skyDesc{};

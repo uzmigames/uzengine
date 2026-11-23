@@ -1,13 +1,24 @@
 /// UzEngine Aerial Perspective Volume — compute shader.
 ///
-/// Fills a 32x32x16 RGBA16F 3D texture with per-voxel inscattering (RGB)
-/// and mean transmittance (A) for the camera's aerial perspective.
+/// Fills a 32x32x16 RGBA16F 3D texture with the camera-to-slice aerial
+/// perspective: RGB = inscattered luminance integrated from the camera to the
+/// slice depth, A = mean transmittance over that same path. Each texel is
+/// therefore the full integral the consumer applies in one sample
+/// (`color = color * ap.a + ap.rgb`), not a per-slice segment.
+///
+/// One thread per screen column (XY); the thread walks the depth slices in
+/// order and carries the running (inscatter, throughput) forward, so slice k
+/// holds exactly the prefix integral over [camera, depth(k)] with the same
+/// quadrature positions a per-slice march would use. This is the Z-prefix form
+/// of Hillaire's RenderCameraAerialPerspectiveVolumeCS, which marches
+/// camera->slice depth per slice.
 ///
 /// @ref Hillaire 2020 "A Scalable and Production Ready Sky and Atmosphere
 ///      Rendering Technique" — Section 5.3 Aerial Perspective
 /// @ref Bruneton & Neyret 2017 "Precomputed Atmospheric Scattering"
 ///
-/// Dispatch: [4, 4, 16] thread groups of [8, 8, 1] = 32x32x16 total threads.
+/// Dispatch: [4, 4, 1] thread groups of [8, 8, 1] = 32x32 columns; the Z
+/// loop is inside the shader (depthSlices iterations).
 
 #include "../common/constants.hlsli"
 
@@ -27,7 +38,7 @@ cbuffer AtmosphereParams : register(b0) {
 cbuffer APVolumeCB : register(b2) {
     row_major float4x4 invViewProj;
     float4 cameraPosWorld;   ///< Camera world position (cm), w unused.
-    float4 sunDirIntensity;  ///< Sun direction (xyz), intensity (w).
+    float4 sunDirIntensity;  ///< Sun direction (xyz), legacy scalar intensity (w, unused — see sunColorRgb).
     float  mieAnisotropy;
     float  rayleighScale;    ///< Artistic Rayleigh multiplier.
     float  mieScale;         ///< Artistic Mie multiplier.
@@ -35,9 +46,12 @@ cbuffer APVolumeCB : register(b2) {
     uint   outputUavIdx;
     uint   depthSlices;
     float  totalDepthKm;
-    uint   multiScatterLutIdx;
+    uint   multiScatterLutIdx;   ///< Unused: no pass writes a multi-scatter LUT (ATM-05). Kept for layout.
     uint   scatteringLut3DIdx;
     float  muSMin;
+    float2 _apPad0;
+    float4 sunColorRgb;      ///< Sun illuminance RGB — the same `skySunColor` the sky pass integrates
+                             ///< with (ATM-06), so haze and sky share one sun. w unused.
 };
 
 SamplerState linearSampler : register(s0);
@@ -48,10 +62,13 @@ SamplerState linearSampler : register(s0);
 /// @constants MieExtinctionScale = 1.11
 static const float kMieExtinctionScale = 1.11f;
 
-/// Number of ray-march steps per voxel slice.
-/// @ref Hillaire 2020 — 8 steps for AP volume is sufficient
+/// Number of ray-march steps per depth-slice span. The prefix accumulation
+/// means slice k has integrated (k+1)*NUM_AP_STEPS samples from the camera.
 /// @constants NUM_AP_STEPS = 8
 static const int NUM_AP_STEPS = 8;
+
+/// Volume XY resolution (matches the 32x32x16 texture and the [4,4,1] dispatch).
+static const uint kVolumeXY = 32;
 
 // ─── Atmosphere helpers (shared with sky_atmosphere_ps.hlsl) ───────────────
 
@@ -86,16 +103,6 @@ float3 SampleTransmittanceLut(float3 samplePos, float3 queryDir,
     return float3(1, 1, 1);
 }
 
-/// Sample transmittance between two points using the LUT.
-/// @ref Bruneton 2017 — T(a→b) = T(origin→b) / T(origin→a)
-float3 TransmittanceBetween(float3 posA, float3 posB, float3 dir,
-    float bR, float tR)
-{
-    float3 Ta = SampleTransmittanceLut(posA, dir, bR, tR);
-    float3 Tb = SampleTransmittanceLut(posB, dir, bR, tR);
-    return max(Tb, 1e-6) / max(Ta, 1e-6);
-}
-
 /// @ref Cornette-Shanks 1992 — Rayleigh phase function
 /// @constants Rayleigh coefficient = 3 / (16 * PI)
 float RayleighPhase(float cosTheta)
@@ -124,10 +131,11 @@ float2 RaySphereIntersect(float3 origin, float3 dir, float radius)
     return float2(-b - sq, -b + sq);
 }
 
-// ─── Depth slicing — exponential distribution ──────────────────────────────
+// ─── Depth slicing — quadratic distribution ────────────────────────────────
 
-/// @ref Hillaire 2020 — exponential depth distribution for AP volume
-/// More slices near camera where AP changes fastest.
+/// @ref Hillaire 2020 — non-linear depth distribution for the AP volume:
+/// more slices near the camera where AP changes fastest. The consumer
+/// (deferred_lighting_ps) inverts this with w = sqrt(depth / totalDepth).
 /// @constants depthExponent = 2.0 (quadratic bias toward near)
 float SliceToDepthKm(uint slice, uint totalSlices, float totalDepth)
 {
@@ -135,16 +143,24 @@ float SliceToDepthKm(uint slice, uint totalSlices, float totalDepth)
     return totalDepth * t * t;
 }
 
+/// Luminance-weighted mean transmittance for the single alpha channel.
+/// @ref Hillaire 2020 — grey transmittance is sufficient for AP compositing.
+float MeanTransmittance(float3 T)
+{
+    return dot(T, float3(0.2126, 0.7152, 0.0722));
+}
+
 // ─── Main compute ──────────────────────────────────────────────────────────
 
 [numthreads(8, 8, 1)]
 void main(uint3 DTid : SV_DispatchThreadID)
 {
-    uint3 volumeSize = uint3(32, 32, depthSlices);
-    if (any(DTid >= volumeSize)) return;
+    if (any(DTid.xy >= uint2(kVolumeXY, kVolumeXY))) return;
+
+    RWTexture3D<float4> outTex = ResourceDescriptorHeap[outputUavIdx];
 
     // ── Screen UV from voxel XY ───────────────────────────────────────────
-    float2 uv = (float2(DTid.xy) + 0.5) / float2(volumeSize.xy);
+    float2 uv = (float2(DTid.xy) + 0.5) / float2(kVolumeXY, kVolumeXY);
 
     // ── Reconstruct view ray from UV (2-point unproject for stability) ────
     float2 ndc = uv * 2.0 - 1.0;
@@ -163,41 +179,30 @@ void main(uint3 DTid : SV_DispatchThreadID)
     if (distToCenter < minSafe)
         cameraSkyKm = cameraSkyKm * (minSafe / distToCenter);
 
-    // ── Depth range for this slice ────────────────────────────────────────
-    float depthNearKm = (DTid.z > 0)
-        ? SliceToDepthKm(DTid.z - 1, depthSlices, totalDepthKm)
-        : 0.0;
-    float depthFarKm = SliceToDepthKm(DTid.z, depthSlices, totalDepthKm);
-
     // ── Intersect atmosphere shell ────────────────────────────────────────
     float2 atmoHit = RaySphereIntersect(cameraSkyKm, rayDir, topRadiusKm);
     if (atmoHit.y < 0.0) {
-        // Ray misses atmosphere entirely — no AP
-        RWTexture3D<float4> outTex = ResourceDescriptorHeap[outputUavIdx];
-        outTex[DTid] = float4(0, 0, 0, 1);
+        // Ray misses atmosphere entirely — no AP along the whole column.
+        for (uint zMiss = 0; zMiss < depthSlices; ++zMiss)
+            outTex[uint3(DTid.xy, zMiss)] = float4(0, 0, 0, 1);
         return;
     }
 
-    // Clip ray to atmosphere bounds
-    float tStart = max(atmoHit.x, 0.0) + depthNearKm;
-    float tEnd   = max(atmoHit.x, 0.0) + depthFarKm;
-    tEnd = min(tEnd, atmoHit.y);
+    // Camera-relative origin of the slice depths: the atmosphere entry point
+    // when the camera is in space, the camera itself otherwise.
+    float tAtmo  = max(atmoHit.x, 0.0);
+    float tLimit = atmoHit.y;
 
-    // Clip at planet surface
+    // Clip at planet surface: nothing scatters past the ground, the running
+    // integral is held constant for the slices behind it.
     float2 groundHit = RaySphereIntersect(cameraSkyKm, rayDir, bottomRadiusKm);
     if (groundHit.x > 0.0) {
-        tEnd = min(tEnd, groundHit.x);
-    }
-
-    if (tEnd <= tStart) {
-        RWTexture3D<float4> outTex = ResourceDescriptorHeap[outputUavIdx];
-        outTex[DTid] = float4(0, 0, 0, 1);
-        return;
+        tLimit = min(tLimit, groundHit.x);
     }
 
     // ── Scattering parameters ─────────────────────────────────────────────
     float3 sunDir   = normalize(sunDirIntensity.xyz);
-    float  sunI     = sunDirIntensity.w;
+    float3 sunRgb   = sunColorRgb.rgb;
     float  cosTheta = dot(rayDir, sunDir);
     float  phaseR   = RayleighPhase(cosTheta);
     float  phaseM   = MiePhaseHG(cosTheta, mieAnisotropy);
@@ -206,66 +211,57 @@ void main(uint3 DTid : SV_DispatchThreadID)
                  * rayleighScale;
     float  betaM = mieBeta * mieScale;
 
-    // ── Ray march — accumulate inscattering and transmittance ─────────────
+    // ── Prefix march — camera → each slice depth ──────────────────────────
     /// @ref Hillaire 2015 "Physically Based & Unified Volumetric Rendering
     ///      in Frostbite" — analytical integration within each step
-    float stepLen = (tEnd - tStart) / float(NUM_AP_STEPS);
-
     float3 inscattering = float3(0, 0, 0);
     float3 throughput   = float3(1, 1, 1);
+    float  tPrev        = tAtmo;
 
-    for (int i = 0; i < NUM_AP_STEPS; ++i) {
-        float t = tStart + (float(i) + 0.5) * stepLen;
-        float3 sampleKm = cameraSkyKm + rayDir * t;
-        float altKm = max(0.0, length(sampleKm) - bottomRadiusKm);
+    for (uint z = 0; z < depthSlices; ++z) {
+        float tSlice = tAtmo + SliceToDepthKm(z, depthSlices, totalDepthKm);
+        float tEnd   = min(tSlice, tLimit);
 
-        // Density at sample point
-        float densR = exp(-altKm / rayleighScaleH);
-        float densM = exp(-altKm / mieScaleH);
+        if (tEnd > tPrev) {
+            float stepLen = (tEnd - tPrev) / float(NUM_AP_STEPS);
 
-        // Extinction
-        float3 extR = float3(rayleighBetaX, rayleighBetaY, rayleighBetaZ) * densR;
-        float3 extM = mieBeta * kMieExtinctionScale * densM;
-        float3 ext  = extR + extM;
+            for (int i = 0; i < NUM_AP_STEPS; ++i) {
+                float t = tPrev + (float(i) + 0.5) * stepLen;
+                float3 sampleKm = cameraSkyKm + rayDir * t;
+                float altKm = max(0.0, length(sampleKm) - bottomRadiusKm);
 
-        // Step transmittance
-        float3 T_step = exp(-ext * stepLen);
+                // Density at sample point
+                float densR = exp(-altKm / rayleighScaleH);
+                float densM = exp(-altKm / mieScaleH);
 
-        // Sun transmittance from precomputed LUT
-        float3 sunT = SampleTransmittanceLut(sampleKm, sunDir,
-                                              bottomRadiusKm, topRadiusKm);
+                // Extinction
+                float3 extR = float3(rayleighBetaX, rayleighBetaY, rayleighBetaZ) * densR;
+                float3 extM = mieBeta * kMieExtinctionScale * densM;
+                float3 ext  = extR + extM;
 
-        // In-scattering (Rayleigh + Mie, phase-weighted)
-        float3 scatterR = betaR * densR * phaseR;
-        float3 scatterM = betaM * densM * phaseM;
-        float3 scatter = sunT * (scatterR + scatterM);
+                // Step transmittance
+                float3 T_step = exp(-ext * stepLen);
 
-        // Multi-scattering contribution (isotropic)
-        if (multiScatterLutIdx != 0 && multiScatterLutIdx != kSentinelSrvIndex) {
-            float h = length(sampleKm);
-            float cosS = dot(normalize(sampleKm), sunDir);
-            // Multi-scatter LUT: U = (cosS*0.5+0.5), V = (h-bR)/(tR-bR)
-            float2 msUv = float2(cosS * 0.5 + 0.5,
-                                  saturate((h - bottomRadiusKm) / (topRadiusKm - bottomRadiusKm)));
-            Texture2D<float4> msLut = ResourceDescriptorHeap[multiScatterLutIdx];
-            float3 ms = msLut.SampleLevel(linearSampler, msUv, 0).rgb;
-            // Multi-scatter adds isotropic light (no phase function)
-            float3 msScatter = ms * (betaR * densR + betaM * densM);
-            scatter += msScatter;
+                // Sun transmittance from precomputed LUT
+                float3 sunT = SampleTransmittanceLut(sampleKm, sunDir,
+                                                      bottomRadiusKm, topRadiusKm);
+
+                // In-scattering (Rayleigh + Mie, phase-weighted)
+                float3 scatterR = betaR * densR * phaseR;
+                float3 scatterM = betaM * densM * phaseM;
+                float3 scatter = sunT * (scatterR + scatterM);
+
+                // Frostbite analytical integration within each step
+                // @ref Hillaire 2015 — S_int = (S - S * T_step) / ext
+                float3 Sint = (scatter - scatter * T_step) / max(ext, 1e-6);
+                inscattering += throughput * Sint * sunRgb;
+                throughput *= T_step;
+            }
+            tPrev = tEnd;
         }
 
-        // Frostbite analytical integration within each step
-        // @ref Hillaire 2015 — S_int = (S - S * T_step) / ext
-        float3 Sint = (scatter - scatter * T_step) / max(ext, 1e-6);
-        inscattering += throughput * Sint * sunI;
-        throughput *= T_step;
+        // Slice z = integral over [camera, depth(z)].
+        outTex[uint3(DTid.xy, z)] = float4(max(inscattering, 0.0),
+                                           saturate(MeanTransmittance(throughput)));
     }
-
-    // Mean transmittance (single scalar for alpha channel)
-    // @ref Hillaire 2020 — use luminance-weighted mean for perceptual correctness
-    float meanTransmittance = dot(throughput, float3(0.2126, 0.7152, 0.0722));
-
-    // ── Write output ──────────────────────────────────────────────────────
-    RWTexture3D<float4> outTex = ResourceDescriptorHeap[outputUavIdx];
-    outTex[DTid] = float4(max(inscattering, 0.0), saturate(meanTransmittance));
 }
