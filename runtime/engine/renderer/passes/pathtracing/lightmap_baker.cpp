@@ -173,7 +173,7 @@ struct LightmapBaker::Impl {
 
     bool CollectInstances(std::span<const DrawCommand> draws, std::span<const GPUMesh> meshes, World* world);
     bool CreateResources();
-    bool WriteOutputs(IVFS* vfs);
+    bool WriteOutputs(IVFS* vfs, World* world);
 #ifdef _WIN32
     bool CreateComputePipeline(DX12Device* dx, ShaderCompiler& compiler, EngineShader shader, uint32_t rootDwords,
                                ComPtr<ID3D12RootSignature>& root, ComPtr<ID3D12PipelineState>& pso);
@@ -484,6 +484,9 @@ bool LightmapBaker::Impl::CollectInstances(std::span<const DrawCommand> draws, s
     UZ_LOG(Renderer, Info, "LightmapBaker: {} instance(s) packed, atlas coverage {:.1f} % ({} budget shrink(s)); "
            "skipped {} draw(s) without UV1, {} without a named entity",
            instances.size(), packed.coverage * 100.f, packed.scaleIterations, skippedNoUV1, skippedUnnamed);
+    if (skippedNoUV1)
+        UZ_LOG(Renderer, Warning, "LightmapBaker: skipped {} draw(s) without UV1; cook with --generate-lightmap-uvs before baking",
+               skippedNoUV1);
     return true;
 }
 
@@ -533,7 +536,7 @@ bool LightmapBaker::Impl::CreateResources() {
     return true;
 }
 
-bool LightmapBaker::Impl::WriteOutputs(IVFS* vfs) {
+bool LightmapBaker::Impl::WriteOutputs(IVFS* vfs, World* world) {
     if (!vfs) { Fail("no VFS to write through"); return false; }
     const auto sceneOs = vfs->ResolvePath(request.sceneVfsPath);
     if (!sceneOs) { Fail("scene path '" + request.sceneVfsPath + "' does not resolve inside the content root"); return false; }
@@ -638,6 +641,23 @@ bool LightmapBaker::Impl::WriteOutputs(IVFS* vfs) {
         out.write(text.data(), std::streamsize(text.size()));
         if (!out) { Fail("short write on scene '" + *sceneOs + "'"); return false; }
     }
+    // Publish the exact produced metadata for callers that preserve their own
+    // original scene text rather than serializing the entire World.
+    if (world) {
+        world->lightmapPath = atlasVfs;
+        auto& registry = world->GetRegistry();
+        for (auto [entity, mesh] : registry.view<StaticMeshComponent>().each()) mesh.lightmapped = false;
+        for (const auto& instance : instances) {
+            const auto entity = static_cast<entt::entity>(instance.entityId);
+            if (auto* mesh = registry.try_get<StaticMeshComponent>(entity)) {
+                mesh->lightmapped = true;
+                mesh->lightmapScaleX = instance.scaleBias[0];
+                mesh->lightmapScaleY = instance.scaleBias[1];
+                mesh->lightmapBiasX = instance.scaleBias[2];
+                mesh->lightmapBiasY = instance.scaleBias[3];
+            }
+        }
+    }
     char buffer[512];
     std::snprintf(buffer, sizeof(buffer),
                   "wrote '%s' (%ux%u RGBA16F, %u covered texels, mean E/pi %.4f %.4f %.4f, max %.3f) and '%s' "
@@ -668,7 +688,7 @@ bool LightmapBaker::AddPasses(rg::RgBuilder& builder, CBAllocation perFrame, RTM
         // The readback copy was submitted last frame; map, write the files, finish.
         if (frameIndex <= p.readbackFrame) return true;
         p.bakeSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - p.start).count();
-        if (!p.WriteOutputs(vfs)) return false;
+        if (!p.WriteOutputs(vfs, world)) return false;
         p.state = LightmapBakeState::Done;
         p.ReleaseBakeResources();
         return true;

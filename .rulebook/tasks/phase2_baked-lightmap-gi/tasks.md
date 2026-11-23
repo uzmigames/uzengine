@@ -35,8 +35,8 @@
 ### 1.4 Scene Integration
 - [x] 1.4.1 Add `lightmapPath` field to scene file format — per-scene baked lightmap reference.
   - note: CPU-proven by `SceneLoaderTest.LightmapAtlasAndInstanceRectRoundtrip`: root atlas path, per-mesh lightmapped flag/scale-bias, legacy defaults, invalid-input preservation and scene replacement.
-- [ ] 1.4.2 Add editor command to trigger lightmap bake (CLI: `--bake-lightmaps`).
-  - note: NOT done. The baker is invocable via SceneRenderer::RequestLightmapBake (internal) and was GPU-validated through a throwaway harness; the user-facing uzcook --bake-lightmaps CLI is not wired yet.
+- [x] 1.4.2 Add editor command to trigger lightmap bake (CLI: `--bake-lightmaps`).
+  - note: uzcook uses the shared hidden-HWND Application host and full SceneRenderer. CLI-validated on RTX 5080: 512-square RGBA16F atlas in 0.07 s, byte-identical to the GPU harness; Camera B floor red/green lift 10.6155%/2.6965%. Lightmap-only JSON merge preserves every other source byte; six CLI regressions pass. Build/layouts/runtime gates pass (181 shaders; 8303 ran, 8290 passed, 13 skips, 0 failed). OFF captures match retained Cornell and pristine references. Evidence: _evidence/lighting/baked-lightmap-phaseD-cli/report.md.
 - [x] 1.4.3 Add CVar `r.Lightmap` (0=off, 1=baked only, 2=baked+realtime blend).
   - note: registered once as an integer (default 0, range 0..2), CPU-proven by `LightmapCPU.CVarDefaultsOff`. Mode 2 blends by atlas alpha. Rendered behavior remains GPU-validated 2026-11-20 (OFF r.Lightmap=0 byte-identical 21/21 vs pristine d0feaf7e on normal+lightmapped scenes; r.Lightmap=1 RT2==baked constant on 100% covered pixels; evidence _evidence/lighting/baked-lightmap-phaseC-gpu/report.md).
 
