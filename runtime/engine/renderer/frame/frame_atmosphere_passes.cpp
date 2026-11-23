@@ -429,6 +429,14 @@ void SceneRenderer::RegisterAtmosphereFogCloudPasses(rg::RgBuilder& rgBuilder, F
             cloudInput.velocityRes       = ctx.velocityRes;
             cloudInput.transmittanceLut  = m_transmittanceLut;
             cloudInput.aerialPerspectiveAvailable = cloudPerFrame.aerialPerspectiveEnabled != 0;
+            // Sun transmittance toward the clouds (UE5 bUsePerSampleAtmosphericLightTransmittance, CLD-01):
+            // the same LUT and radii the composite's aerial perspective uses.
+            if (cloudInput.aerialPerspectiveAvailable) {
+                cloudInput.transmittanceLutSrv = cloudPerFrame.transmittanceLutSrvIndex;
+                cloudInput.atmosphereBottomKm = cloudPerFrame.apBottomRadiusKm;
+                cloudInput.atmosphereTopKm = cloudPerFrame.apTopRadiusKm;
+            }
+            cloudInput.perSampleAtmosphericLightTransmittance = cloudComp.usePerSampleAtmosphericLightTransmittance;
             cloudInput.globalCoverage    = cloudComp.coverage;
 
             // ── Additional tracing/quality parameters from VolumetricCloudsComponent ──

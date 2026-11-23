@@ -71,6 +71,8 @@ namespace uz {
 
 static auto* cv_CloudAerialPerspective = UZ_CVAR_BOOL("r.Clouds.AerialPerspective", true,
     "Bruneton camera-to-cloud aerial perspective (off restores legacy haze)");
+static auto* cv_CloudSunTransmittance = UZ_CVAR_BOOL("r.Clouds.AtmosphericLightTransmittance", true,
+    "Attenuate the sun reaching the clouds by the sky transmittance LUT and the planet shadow (off restores the untransmitted sun)");
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Lifecycle
@@ -650,7 +652,12 @@ struct alignas(16) CloudCB {
     float heightCumulusStart;
     float lightMarchHeightScale;
     float aerialPerspectiveDensity;
-    float padding[100];
+    // Atmospheric light transmittance (phase2-volumetric-clouds-ue5-parity I.1-I.3, review CLD-01).
+    uint32_t transmittanceLutSrv;    // offset 624: sky transmittance LUT SRV (UINT32_MAX = none)
+    float atmosphereBottomKm;        // offset 628
+    float atmosphereTopKm;           // offset 632
+    uint32_t perSampleTransmittance; // offset 636: 1 = sample the LUT per march step
+    float padding[96];
 };
 
 static_assert(sizeof(CloudCB) == 1024, "CloudCB must be 1024 bytes for CBV alignment");
@@ -662,6 +669,8 @@ static_assert(offsetof(CloudCB, layerShape) == 432);
 static_assert(offsetof(CloudCB, layerProfile) == 496);
 static_assert(offsetof(CloudCB, skyBottomVisibility) == 560);
 static_assert(offsetof(CloudCB, aerialPerspectiveDensity) == 620);
+static_assert(offsetof(CloudCB, transmittanceLutSrv) == 624);
+static_assert(offsetof(CloudCB, perSampleTransmittance) == 636);
 // The HLSL copy declares g_windVelocity as three scalars: a float3 at 152 would move to 160 and
 // shift the tail by 8 bytes (block B.4).
 static_assert(offsetof(CloudCB, windVelocity) == 152);
@@ -788,6 +797,10 @@ static CloudCB MakeCloudCB(const CloudPassInput& input, uint32_t shapeSrv,
     cb.heightCumulusStart = cv_CloudCumulusStart->value;
     cb.lightMarchHeightScale = cv_CloudLightDistance->value;
     cb.aerialPerspectiveDensity = cv_CloudAerialDens->value;
+    cb.transmittanceLutSrv = UINT32_MAX; // RegisterPasses binds the LUT once it is known to be readable
+    cb.atmosphereBottomKm = input.atmosphereBottomKm;
+    cb.atmosphereTopKm = input.atmosphereTopKm;
+    cb.perSampleTransmittance = input.perSampleAtmosphericLightTransmittance ? 1u : 0u;
     cb.layerCount = input.useExplicitLayers ? std::clamp(input.layerCount, 1u, 4u) : 1u;
     cb.weatherSrv = UINT32_MAX;
     cb.explicitLayers = input.useExplicitLayers || !input.weatherTexturePath.empty();
@@ -1127,10 +1140,21 @@ void CloudPass::RegisterPasses(rg::RgBuilder& rgBuilder, rg::RgStateRegistry* st
     cb.shadowBufferSrv = m_shadowBufferSrv;
     cb.shadowCascadeCount = m_shadowFrameCount;
     cb.frontDepthUav = m_frontDepthUav;
-    const bool aerialPerspective = cv_CloudAerialPerspective->value != 0
-        && input.aerialPerspectiveAvailable && input.transmittanceLut.IsValid();
+    const bool lutReadable = input.aerialPerspectiveAvailable && input.transmittanceLut.IsValid()
+        && input.transmittanceLutSrv != UINT32_MAX;
+    const bool aerialPerspective = cv_CloudAerialPerspective->value != 0 && lutReadable;
     // The physical composite replaces, rather than stacks with, legacy exponential haze.
     if (aerialPerspective) cb.aerialPerspectiveDensity = 0.0f;
+    // Sun reaching the clouds through the atmosphere (UE5 parity, review CLD-01): the march samples the
+    // same LUT toward the sun. r.Clouds.AtmosphericLightTransmittance 0 restores the untransmitted sun.
+    const bool sunTransmittance = cv_CloudSunTransmittance->value != 0 && lutReadable;
+    if (sunTransmittance) cb.transmittanceLutSrv = input.transmittanceLutSrv;
+    static bool loggedTransmittance = false;
+    if (sunTransmittance && !loggedTransmittance) {
+        UZ_LOG(Renderer, Info, "CloudPass: sun transmittance LUT bound (SRV={}, perSample={}, atmosphere {:.0f}-{:.0f} km)",
+               cb.transmittanceLutSrv, cb.perSampleTransmittance, cb.atmosphereBottomKm, cb.atmosphereTopKm);
+        loggedTransmittance = true;
+    }
     if (m_temporalUpscale) {
         cb.temporalUpscale = 1;
         cb.fullWidth = renderWidth;
@@ -1187,7 +1211,7 @@ void CloudPass::RegisterPasses(rg::RgBuilder& rgBuilder, rg::RgStateRegistry* st
     static_assert(sizeof(rootConst) / sizeof(rootConst[0]) <= 12);
     const auto cloudOut = rgBuilder.ImportTrackedTexture("Cloud_Output", m_outputTexture);
     const auto frontDepth = rgBuilder.ImportTrackedTexture("Cloud_FrontDepth", m_frontDepthTexture);
-    const auto atmosphereLut = aerialPerspective
+    const auto atmosphereLut = (aerialPerspective || sunTransmittance)
         ? rgBuilder.ImportTrackedTexture("TransmittanceLUT", input.transmittanceLut) : rg::RgResourceId{};
     const auto shapeRes = m_shapeNoiseTexture.IsValid()
         ? rgBuilder.ImportTrackedTexture("Cloud_ShapeNoise", m_shapeNoiseTexture) : rg::RgResourceId{};
@@ -1209,6 +1233,7 @@ void CloudPass::RegisterPasses(rg::RgBuilder& rgBuilder, rg::RgStateRegistry* st
         if (detailRes.IsValid()) pb.Read(detailRes, RHIResourceState::ShaderResource);
         if (stbnRes.IsValid()) pb.Read(stbnRes, RHIResourceState::ShaderResource);
         if (weatherRes.IsValid()) pb.Read(weatherRes, RHIResourceState::ShaderResource);
+        if (sunTransmittance) pb.Read(atmosphereLut, RHIResourceState::ShaderResource);
         for (uint32_t i = 0; i < m_shadowFrameCount; ++i)
             pb.Read(m_shadowResources[i], RHIResourceState::ShaderResource);
         pb.SetExecutionCallback([=, this](IRHICommandList* cmd, const rg::RgPassResources&) {

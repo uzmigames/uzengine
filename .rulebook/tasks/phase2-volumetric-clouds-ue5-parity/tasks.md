@@ -17,25 +17,25 @@ Blocked items from Phase 0 (0.12, 0.B1–B4) are addressed in Phase A below.
 
 Source: `W:/UE_5.6_Source/.../VolumetricCloudComponent.cpp` constructor defaults.
 
-- [ ] A.1 Fix `layerBottomAltitudeKm` default: 7.0 → **5.0** km (UE5: `LayerBottomAltitude = 5.0f`).
-- [ ] A.2 Fix `layerHeightKm` default: 6.0 → **10.0** km (UE5: `LayerHeight = 10.0f`).
-- [ ] A.3 Fix `skyLightCloudBottomOcclusion` default: 0.2 → **0.5** (UE5: `SkyLightCloudBottomOcclusion = 0.5f`).
-- [ ] A.4 Fix `viewSampleCountScale` default: 0.5 → **1.0** (UE5: `ViewSampleCountScale = 1.0f`).
-- [ ] A.5 Fix `reflectionViewSampleCountScale` default: 0.1 → **1.0** (UE5: `ReflectionViewSampleCountScaleValue = 1.0f`).
-- [ ] A.6 Fix `shadowViewSampleCountScale` default: 0.5 → **1.0** (UE5: `ShadowViewSampleCountScale = 1.0f`).
-- [ ] A.7 Fix `shadowReflectionViewSampleCountScale` default: 0.1 → **1.0** (UE5: `ShadowReflectionViewSampleCountScaleValue = 1.0f`).
-- [ ] A.8 Fix `shadowTracingDistance` default: 10.0 → **15.0** km (UE5: `ShadowTracingDistance = 15.0f`).
-- [ ] A.9 Fix `stopTracingTransmittanceThreshold` default: 0.01 → **0.005** (UE5: `StopTracingTransmittanceThreshold = 0.005f`).
-- [ ] A.10 Fix `aerialPerspectiveRayleighScatteringFadeDistance` default: 10.0 → **0.0** (UE5: all 4 AP distances default 0.0).
-- [ ] A.11 Fix `aerialPerspectiveMieScatteringFadeDistance` default: 10.0 → **0.0** (UE5: same).
+- [x] A.1 Fix `layerBottomAltitudeKm` default: 7.0 → **5.0** km (UE5: `LayerBottomAltitude = 5.0f`). GPU-validated 2026-11-23 (`_evidence/lighting/clouds-ue5-parity-2026-11-23/report.md`): `-defaults` captures log `layerBot=5.0, layerH=10.0`, every pose re-lays the deck (montage/defaults.jpg).
+- [x] A.2 Fix `layerHeightKm` default: 6.0 → **10.0** km (UE5: `LayerHeight = 10.0f`). GPU-validated with A.1 (raymarch cost x2 for the thicker layer, inherent).
+- [ ] A.3 Fix `skyLightCloudBottomOcclusion` default: 0.2 → **0.5** (UE5: `SkyLightCloudBottomOcclusion = 0.5f`). Header default changed (2026-11-23 batch) but the march still takes its bottom visibility from `r.Cloud.SkyBottomVisibility`: render-inert, nothing to validate until it is consumed.
+- [ ] A.4 Fix `viewSampleCountScale` default: 0.5 → **1.0** (UE5: `ViewSampleCountScale = 1.0f`). Header default changed; uploaded to CloudCB but the adaptive march does not read it: render-inert.
+- [ ] A.5 Fix `reflectionViewSampleCountScale` default: 0.1 → **1.0** (UE5: `ReflectionViewSampleCountScaleValue = 1.0f`). Header default changed; clouds are not traced in reflections yet: render-inert.
+- [x] A.6 Fix `shadowViewSampleCountScale` default: 0.5 → **1.0** (UE5: `ShadowViewSampleCountScale = 1.0f`). GPU-validated 2026-11-23: `cloud_shadow_cs.hlsl` steps 32 → 64 in the `r.Clouds.GroundShadows 1` silhouettes scene (cascade cost x2.0), ground shadow image unchanged (mean |dY|/Y 0.0006, edges only).
+- [ ] A.7 Fix `shadowReflectionViewSampleCountScale` default: 0.1 → **1.0** (UE5: `ShadowReflectionViewSampleCountScaleValue = 1.0f`). Header default changed; not read by any pass: render-inert.
+- [ ] A.8 Fix `shadowTracingDistance` default: 10.0 → **15.0** km (UE5: `ShadowTracingDistance = 15.0f`). Header default changed; the light march is bounded by `r.Cloud.LightMarchHeightScale` instead: render-inert.
+- [x] A.9 Fix `stopTracingTransmittanceThreshold` default: 0.01 → **0.005** (UE5: `StopTracingTransmittanceThreshold = 0.005f`). GPU-validated 2026-11-23 via a Lua-pinned A/B (threshold held at 0.01 on the after binary): image delta 1e-5 (invisible) and Cloud_Raymarch within 1 % of the 0.005 default in an interleaved same-batch measurement (8.33 vs 8.41 ms sun pose) - cost-neutral. Separately, the batch's ray-march shader costs +10-12 % over e36b85bf in that same batch regardless of CVar or threshold (7.40 → 8.32 ms sun, 7.84 → 8.66 ms away; bytecode 26.4 → 31.2 KB, the per-sample lookup branch sits inside the march loop).
+- [ ] A.10 Fix `aerialPerspectiveRayleighScatteringFadeDistance` default: 10.0 → **0.0** (UE5: all 4 AP distances default 0.0). Header default changed; the composite's aerial perspective does not read it: render-inert.
+- [ ] A.11 Fix `aerialPerspectiveMieScatteringFadeDistance` default: 10.0 → **0.0** (UE5: same). Header default changed; render-inert as A.10.
 - [ ] A.12 Add **`planetRadius`** property: `float planetRadius = 6360.0f` (km). Used when no SkyAtmosphere is present.
 - [ ] A.13 Add **`groundAlbedo`** property: `Color groundAlbedo = {170, 170, 170}` (≈0.4 linear). Ground albedo for bottom lighting.
-- [ ] A.14 Add **`usePerSampleAtmosphericLightTransmittance`** property: `bool = false`. Per-sample LUT lookup vs global transmittance.
+- [x] A.14 Add **`usePerSampleAtmosphericLightTransmittance`** property: `bool = false`. Per-sample LUT lookup vs global transmittance. GPU-validated 2026-11-23: serializer key, CloudCB and Lua wired; per-sample captures log `perSample=1`, tops brighter/less red than the per-ray entry lookup at sunset (x1.036-1.039, b/r 0.30 → 0.33). The lookup it drives has the I.x sampler defect (see I.4).
 - [ ] A.15 Add **`bVisibleInRealTimeSkyCaptures`** property: `bool = true`. Controls cloud visibility in sky light captures.
 - [ ] A.16 Add **`bRenderInMainPass`** property: `bool = true`. Controls if clouds render in main pass.
-- [ ] A.17 Update `cloud_test.uzscene` with corrected defaults.
-- [ ] A.18 Update Lua API: add getters/setters for new properties (planetRadius, groundAlbedo, usePerSampleAtmosphericLightTransmittance, bVisibleInRealTimeSkyCaptures, bRenderInMainPass).
-- [ ] A.19 Build + verify no visual regression with corrected defaults.
+- [x] A.17 Update `cloud_test.uzscene` with corrected defaults. GPU-validated 2026-11-23: 5/10 km layer (CB log `layerBot=5.0, layerH=10.0`, montage/external.jpg).
+- [ ] A.18 Update Lua API: add getters/setters for new properties (planetRadius, groundAlbedo, usePerSampleAtmosphericLightTransmittance, bVisibleInRealTimeSkyCaptures, bRenderInMainPass). Partial (2026-11-23): only `set/get_clouds_use_per_sample_atmospheric_light_transmittance`; the other four properties do not exist yet (A.12, A.13, A.15, A.16).
+- [x] A.19 Build + verify no visual regression with corrected defaults. 2026-11-23: build/layouts/gtests green; `*-notrans-stop001` (after binary, CLD-01 off, A.9 pinned) vs baseline `*-ref`: mean |dY|/Y 0.0002-0.0003 over 1.3-2.1 M sky px in all four poses (noise floor); clouds composite correctly in every pose. The one defect in the batch is the Phase I lookup (I.4), not the defaults.
 
 ## Phase B: Precomputed Noise Textures (Unblock Phase 0 TDR)
 
@@ -131,10 +131,10 @@ Critical feature: clouds cast shadows on the ground and scene geometry.
 
 @ref UE5: `bUsePerSampleAtmosphericLightTransmittance` — sample transmittance LUT per ray-march step instead of using global light transmittance.
 
-- [ ] I.1 When `usePerSampleAtmosphericLightTransmittance=true`, sample the Bruneton transmittance LUT at each ray-march step's altitude.
-- [ ] I.2 Bind transmittance LUT SRV to cloud shader (reuse existing sky atmosphere LUT).
-- [ ] I.3 Apply per-sample transmittance to sun color before computing in-scattering.
-- [ ] I.4 Build + visual verification: clouds at different altitudes should have different sun color tinting (higher = less atmospheric absorption).
+- [x] I.1 When `usePerSampleAtmosphericLightTransmittance=true`, sample the Bruneton transmittance LUT at each ray-march step's altitude. GPU-validated 2026-11-23 (`cloud_sun_transmittance.hlsli`, review CLD-01; fixed build 14:50): per-sample captures log `perSample=1`; the tops see a thinner atmosphere than the per-ray entry lookup (sunset x1.036-1.039 brighter, b/r 0.30 → 0.33 in all three poses; post-sunset excess b/r rises from 0.29 at 15-20 deg to 0.89 at 40-55 deg elevation).
+- [x] I.2 Bind transmittance LUT SRV to cloud shader (reuse existing sky atmosphere LUT). GPU-validated 2026-11-23: CloudCB `transmittanceLutSrv`, `r.Clouds.AtmosphericLightTransmittance` (default on), log `sun transmittance LUT bound (SRV=12315, perSample=…, atmosphere 6360-6420 km)`. The first validation pass found the lookup wrapping through `linearSampler` (s3, bilinear WRAP) at uv.x → 1; the include now clamps uv to texel centres (`lut.GetDimensions`, `clamp(uv, 0.5/size, 1 - 0.5/size)`), reproducing the composite's clamp-sampler lookup. Re-render on the fixed build: no band (see I.4).
+- [x] I.3 Apply per-sample transmittance to sun color before computing in-scattering. GPU-validated in linear HDR 2026-11-23 (`EvaluateMultiScattering(…, sunLight)`): direct sun on cloud-dominated pixels x0.904-0.914 at 40 deg (LUT port 0.902), x0.544-0.567 at 5 deg (port 0.537) with b/r x0.46-0.54 (port 0.43); identical for the sun-facing and anti-sun poses (view-independent, within 0.004); collapses post-sunset (`away` excess x0.066, `horizon` x0.136); sky itself unchanged (0.0). Numbers identical before and after the sampler fix (the clamp only touches the LUT edge).
+- [x] I.4 Build + visual verification: clouds at different altitudes should have different sun color tinting (higher = less atmospheric absorption). GPU-validated 2026-11-23 on the fixed build: altitude gradient present (per-sample tops brighter/less red than per-ray, post-sunset tops pink-lit). The wrap-sampler band found in the first pass (sun -2.5 deg: `away` rows 624-648 @1080p 1.8x its neighbours, peak 2.7x; diagonal streak in `horizon`) is gone after the uv clamp: wrap-zone mask / 25 px ring luminance ratio `away` 1.774 → 1.022 (frame 181, linear HDR) and 2.20 → 1.03 over all 200 frames, `horizon` 1.307 → 0.966 and 1.51 → 0.94, equal to the per-sample and baseline references; band colour back to the bluish ambient. Evidence: `_evidence/lighting/clouds-ue5-parity-2026-11-23/montage/fix.jpg`, `results.json → cld01_defect.fix`.
 
 ## Phase J: Separated Aerial Perspective (Mie vs Rayleigh)
 
@@ -230,9 +230,9 @@ Critical feature: clouds cast shadows on the ground and scene geometry.
 
 ## Testing & Validation
 
-- [ ] T.1 Visual test: screenshot at default camera with corrected UE5 defaults.
-- [ ] T.2 Visual test: screenshot from above cloud layer.
-- [ ] T.3 Visual test: screenshot at sunset (phase function glow + ground contribution).
+- [x] T.1 Visual test: screenshot at default camera with corrected UE5 defaults. 2026-11-23: `cloud_test` at 5/10 km, 200 frames (`_evidence/lighting/clouds-ue5-parity-2026-11-23/captures/after/cloud_test/frames`, montage/external.jpg).
+- [x] T.2 Visual test: screenshot from above cloud layer. 2026-11-23: `above-ref` / `above-defaults` (camera 15 km, 200 frames each; montage/day.jpg, montage/defaults.jpg).
+- [ ] T.3 Visual test: screenshot at sunset (phase function glow + ground contribution). Sunset captured 2026-11-23 (montage/sunset.jpg: warm, dimmed clouds with CLD-01); ground contribution (Phase D) does not exist yet, so not ticked.
 - [ ] T.4 Visual test: screenshot with cloud shadows on ground geometry.
 - [ ] T.5 Visual test: screenshot with dual lights (sun + moon).
 - [ ] T.6 Visual test: clouds visible in water/metallic reflections.
