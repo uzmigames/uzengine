@@ -99,6 +99,9 @@ uint SurfaceCacheFind(SurfaceCacheParams p, SurfaceCacheCellId id) {
 bool SurfaceCacheQuery(SurfaceCacheParams p, float3 pos, float3 n, float3 cameraPos, uint lodBias,
                        out float3 sun, out float3 other, out uint samples) {
     sun = 0.0; other = 0.0; samples = 0u;
+    // GI-01: the record published for its light list alone (r.GI.LocalLights with the cache off) names
+    // no table; there is no cell to read and the consumer shades inline.
+    if (p.keysUav == kSurfaceCacheSentinel) return false;
     const SurfaceCacheCellId id = SurfaceCacheLocate(p, pos, n, cameraPos, lodBias);
     const uint slot = SurfaceCacheFind(p, id);
     bool readable = false;
@@ -170,6 +173,8 @@ uint SurfaceCacheUpdateSlot(SurfaceCacheParams p, float3 pos, float3 n, float3 c
                             float3 sun, float3 other, uint writerTag, out bool inserted, out bool accepted) {
     inserted = false;
     accepted = false;
+    // GI-01: no table behind the record (the light-list-only publication): nothing to update.
+    if (p.keysUav == kSurfaceCacheSentinel) return kSurfaceCacheNoSlot;
     const SurfaceCacheCellId id = SurfaceCacheLocate(p, pos, n, cameraPos, lodBias);
     RWStructuredBuffer<uint2> keys  = ResourceDescriptorHeap[p.keysUav];
     RWStructuredBuffer<uint>  accum = ResourceDescriptorHeap[p.accumUav];

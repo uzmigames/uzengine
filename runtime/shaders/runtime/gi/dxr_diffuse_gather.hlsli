@@ -13,6 +13,7 @@ static const uint kGITraceSentinelSrv = 0xffffffffu;
 #define linearClamp UZ_SDF_REFLECTION_SAMPLER
 #include "gi_hit_material.hlsli"
 #undef linearClamp
+#include "surface_cache_lights.hlsli"   // GI-01: the frame's local lights at the hit, shadow rays on the gather's TLAS
 
 /// @constants Centimetres: 0.05 surface offset and 0.01 minimum distance.
 /// These are numerical self-intersection tolerances, not voxel expansion.
@@ -108,6 +109,22 @@ float3 TraceDxrGatherRadiance(SdfReflectionScene scene, float3 origin, float3 di
     float ndl = saturate(dot(normal, scene.sunDirection));
     float visibility = ndl > 0.0 && any(scene.sunColor > 0.0)
         ? GatherDxrSunVisibility(scene, position, normal) : 0.0;
+    // GI-01: the frame's local lights at the hit (r.GI.LocalLights, through the record the gather already
+    // binds): the cache writers' shadow-ray term with the gather's K (`sdfLocalLights`) and its own bias,
+    // seeded by the hit position as the SDF gather's is. Unshadowed-over-pi irradiance x selection weights;
+    // the variant's albedo (and LUT weight) is applied below, added last so `x + 0` leaves the hit shading
+    // bit for bit when the record is unbound or carries K = 0.
+    float3 localE = 0.0;
+    if (scene.surfaceCacheParamsSrv != 0xffffffffu) {
+        StructuredBuffer<SurfaceCacheParams> cacheParams = ResourceDescriptorHeap[scene.surfaceCacheParamsSrv];
+        const SurfaceCacheParams cache = cacheParams[0];
+        if (cache.sdfLocalLights > 0u) {
+            RaytracingAccelerationStructure tlas = ResourceDescriptorHeap[g_gatherTlasSrv];
+            localE = SurfaceCacheLocalLightRadianceK(cache, cache.sdfLocalLights, position + normal * kGatherDxrBias, normal,
+                                                     float3(1.0, 1.0, 1.0), tlas, kGatherDxrTMin, kGatherDxrBias,
+                                                     SurfaceCacheLightAreaSample(SurfaceCacheLightSeed(position)));
+        }
+    }
 #ifdef UZ_GI_HIT_SPECULAR
 #ifdef UZ_GI_HIT_PERMESH
     // r.GI.HitMaterial.PerMesh (doc 08 section 6): the path tracer's EvaluatePBR structure at the hit -
@@ -125,7 +142,7 @@ float3 TraceDxrGatherRadiance(SdfReflectionScene scene, float3 origin, float3 di
                            + scene.sunColor * (visibility * hs.specularCos);
     const float3 probeShaded = (diffuseAlbedo * hs.diffuseWeight + hs.specularAlbedo)
                              * SdfReflectionIrradiance(scene, position, normal, hitT);
-    return emission + sunShaded + probeShaded;
+    return emission + sunShaded + probeShaded + diffuseAlbedo * localE * hs.diffuseWeight;
 #else
     // r.GI.FinalGather.HitSpecular (doc 06 sections 4, 5.3): the sun Lambert weighted by the LUT's
     // (1 - E_spec) and the sun's GGX lobe toward the ray origin (V = -direction); `normal` is unit and
@@ -135,11 +152,11 @@ float3 TraceDxrGatherRadiance(SdfReflectionScene scene, float3 origin, float3 di
                                                      scene.hitSpecularRoughness, kGiHitSpecularF0,
                                                      scene.hitSpecularLutSrv, UZ_SDF_REFLECTION_SAMPLER);
     return emission + sunLambert * hs.diffuseWeight + scene.sunColor * (visibility * hs.specularCos)
-        + albedo * SdfReflectionIrradiance(scene, position, normal, hitT);
+        + albedo * SdfReflectionIrradiance(scene, position, normal, hitT) + albedo * localE * hs.diffuseWeight;
 #endif
 #else
     return emission + albedo * (scene.sunColor * (ndl * visibility * M_1_PI)
-        + SdfReflectionIrradiance(scene, position, normal, hitT));
+        + SdfReflectionIrradiance(scene, position, normal, hitT)) + albedo * localE;
 #endif
 }
 #endif

@@ -7,6 +7,7 @@
 #include "../lighting/ibl.hlsli"
 #include "rc_probe_guard.hlsli"   // cache probes kept near a surface do not reach behind it (followup-01)
 #include "surface_cache.hlsli"    // Phase D stage 3: the surface radiance cache at an SDF hit (SurfaceCacheQuerySdf)
+#include "surface_cache_light_select.hlsli"   // GI-01: the frame's local lights at an SDF hit (no ray-query code)
 #ifdef UZ_GI_HIT_SPECULAR
 #include "gi_hit_specular.hlsli"  // r.GI.FinalGather.HitSpecular: the sun's GGX lobe at the hit (doc 06)
 #endif
@@ -230,6 +231,43 @@ float3 SdfReflectionIrradiance(SdfReflectionScene scene, float3 position, float3
     return SdfReflectionIrradiance(scene, position, normal, 1e30);
 }
 
+/// GI-01: the unshadowed-over-pi irradiance of the local lights an SDF hit traces, summed with their
+/// selection weights (`surface_cache_light_select.hlsli`: every relevant light when at most K are
+/// relevant, K weighted reservoirs otherwise; K = the record's `sdfLocalLights`,
+/// `r.GI.LocalLights.SdfLights`). Each kept light gets one field shadow trace of the sun's kind
+/// (rayKind 2 from `origin` under the hit normal) that stops kSurfaceCacheSdfShadowClearance short of
+/// the light; a trace that hits or exhausts its budget shadows the light, as the sun's does. Multiply
+/// by the albedo for the Lambert radiance. Zero without a light list or with K = 0 - the record bound
+/// by the cache alone (`r.GI.LocalLights` off) carries K = 0 and this returns before touching the list.
+float3 SdfReflectionLocalLightIrradianceOverPi(SdfReflectionScene scene, SurfaceCacheParams cache, float3 origin,
+                                               float3 normal, float3 hitPosition) {
+    if (cache.lightsSrv == kSurfaceCacheSentinel || cache.lightCount == 0u || cache.sdfLocalLights == 0u) return 0.0;
+    StructuredBuffer<SurfaceCacheLight> lights = ResourceDescriptorHeap[cache.lightsSrv];
+    const uint   k          = min(cache.sdfLocalLights, kSurfaceCacheMaxLocalLights);
+    const uint   count      = min(cache.lightCount, kSurfaceCacheMaxLights);
+    const uint   seed       = SurfaceCacheLightSeed(hitPosition);
+    const float2 areaSample = SurfaceCacheLightAreaSample(seed);
+    const SurfaceCacheLightSelection sel = SurfaceCacheSelectLights(lights, count, k,
+                                                                    (cache.flags & kSurfaceCacheFlagLightsTopK) != 0u,
+                                                                    origin, normal, seed);
+    float3 sum = 0.0;
+    [loop]
+    for (uint s = 0u; s < sel.kept; ++s) {
+        uint  lightIndex;
+        float weight;
+        SurfaceCacheSelectedLight(sel, s, lightIndex, weight);
+        if (!(weight > 0.0)) continue;                   // merged into an earlier slot: traced there
+        const SurfaceCacheLight l = lights[lightIndex];
+        const float3 toTarget = SurfaceCacheLightShadowTarget(l, areaSample) - origin;
+        const float  dist     = length(toTarget);
+        if (dist <= kSurfaceCacheSdfShadowClearance) continue;
+        const float t = TraceSdfRay(scene, origin, toTarget / dist, dist - kSurfaceCacheSdfShadowClearance, 2u, normal);
+        if (t != -1.0) continue;                         // a hit (>= 0) or an exhausted trace (-2): shadowed
+        sum += SurfaceCacheLightIrradianceOverPi(l, origin, normal) * weight;
+    }
+    return sum;
+}
+
 /// The single hit-shading point of every SDF consumer (the final gather, ReSTIR GI, the deferred
 /// SDF reflections): the field's gradient normal, the sun with a field shadow trace, the clipmap's
 /// per-mesh-average reflectance and the radiance-cache probe irradiance.
@@ -270,15 +308,21 @@ float3 ShadeSdfReflectionHit(SdfReflectionScene scene, float3 position, float3 r
         visibility = TraceSdfRay(scene, origin, scene.sunDirection, scene.traceDistance, 2u, normal) == -1.0 ? 1.0 : 0.0;
     }
     float3 albedo = saturate(SampleSdfReflectionSurface(scene, position).gba);
+    // GI-01: the frame's local lights wherever the sun is shaded inline (a cache miss, DirectMode 1; a
+    // readable cell under DirectMode 0 returned above with the TLAS writers' local lights in its sun
+    // layer). Zero when the record is unbound or bound by the cache alone (`sdfLocalLights` 0).
+    const float3 localLambert = albedo * SdfReflectionLocalLightIrradianceOverPi(scene, cache, origin, normal, position);
 #ifdef UZ_GI_HIT_SPECULAR
     // r.GI.FinalGather.HitSpecular (doc 06 sections 4, 5.2): the sun Lambert weighted by the LUT's
     // (1 - E_spec) and the sun's GGX lobe toward the ray origin (V = -rayDirection), both gated by the
-    // same visibility. The probe-irradiance Lambert and the cell's `other` layer are unchanged.
+    // same visibility. The probe-irradiance Lambert and the cell's `other` layer are unchanged. The
+    // local lights' Lambert takes the same LUT weight (the lobe stays the sun's).
     const float3 sunLambert = albedo * (scene.sunColor * (ndl * visibility * M_1_PI));
     const GiHitSunSpecular hs = EvalGiHitSunSpecular(normal, -rayDirection, scene.sunDirection, ndl,
                                                      scene.hitSpecularRoughness, kGiHitSpecularF0,
                                                      scene.hitSpecularLutSrv, UZ_SDF_REFLECTION_SAMPLER);
-    const float3 sunShaded = sunLambert * hs.diffuseWeight + scene.sunColor * (visibility * hs.specularCos);
+    const float3 sunShaded = sunLambert * hs.diffuseWeight + scene.sunColor * (visibility * hs.specularCos)
+                           + localLambert * hs.diffuseWeight;
     if (cellRead) {
         // DirectMode 1: the inline sun (the field's shadow trace) with the cell's `other` layer.
         return sunShaded + cellOther;
@@ -288,24 +332,26 @@ float3 ShadeSdfReflectionHit(SdfReflectionScene scene, float3 position, float3 r
         // lobe or its view-dependent weight.
         const float3 otherTerm = albedo * SdfReflectionIrradiance(scene, origin, normal, hitT);
         SurfaceCacheUpdate(cache, cachePos, normal, SurfaceCacheCameraPos(cache), cache.sdfLodBias,
-                           sunLambert, otherTerm, kSurfaceCacheWriterSdf);
+                           sunLambert + localLambert, otherTerm, kSurfaceCacheWriterSdf);
         return sunShaded + otherTerm;
     }
     return sunShaded + albedo * SdfReflectionIrradiance(scene, origin, normal, hitT);
 #else
+    // The stage-3 expressions, with the local lights added last: `x + 0` leaves them bit for bit when the
+    // term is absent (the record unbound, or `sdfLocalLights` 0).
     if (cellRead) {
         // DirectMode 1: the inline sun (the field's shadow trace) with the cell's `other` layer.
-        return albedo * (scene.sunColor * (ndl * visibility * M_1_PI)) + cellOther;
+        return albedo * (scene.sunColor * (ndl * visibility * M_1_PI)) + cellOther + localLambert;
     }
     if (cellWrite) {
-        const float3 sunTerm   = albedo * (scene.sunColor * (ndl * visibility * M_1_PI));
+        const float3 sunTerm   = albedo * (scene.sunColor * (ndl * visibility * M_1_PI)) + localLambert;
         const float3 otherTerm = albedo * SdfReflectionIrradiance(scene, origin, normal, hitT);
         SurfaceCacheUpdate(cache, cachePos, normal, SurfaceCacheCameraPos(cache), cache.sdfLodBias,
                            sunTerm, otherTerm, kSurfaceCacheWriterSdf);
         return sunTerm + otherTerm;
     }
     return albedo * (scene.sunColor * (ndl * visibility * M_1_PI)
-                   + SdfReflectionIrradiance(scene, origin, normal, hitT));
+                   + SdfReflectionIrradiance(scene, origin, normal, hitT)) + localLambert;
 #endif
 }
 

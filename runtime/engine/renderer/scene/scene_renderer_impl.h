@@ -1050,6 +1050,10 @@
     /// the switch off, or without the ray-traced reflections (the only consumer in stage 1),
     /// nothing is registered and nothing allocated.
     void RegisterSurfaceCacheResolvePass(rg::RgBuilder& rgBuilder, FrameContext& ctx);
+    /// GI-01: the GI lighting record (the cache's binding record with the table unbound and the frame's light
+    /// list) published without the cache (`r.GI.LocalLights`); registered by RegisterSurfaceCacheResolvePass in
+    /// the cache's place when `r.GI.SurfaceCache` is off, once per frame.
+    void RegisterGILightingRecordPass(rg::RgBuilder& rgBuilder, FrameContext& ctx);
 
     /// Registers the surface radiance cache feed trace (Phase D stage 3, `r.GI.SurfaceCache.FeedRays`):
     /// after the radiance-cache probe trace (its completed SH buffer is the hit's indirect term)

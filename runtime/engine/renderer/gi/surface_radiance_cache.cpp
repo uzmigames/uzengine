@@ -25,6 +25,7 @@
 #include "cvar.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -107,6 +108,29 @@ static auto* cv_SCIndirectFrames = UZ_CVAR_INT("r.GI.SurfaceCache.IndirectFrames
 static auto* cv_SCBounces = UZ_CVAR_INT("r.GI.SurfaceCache.Bounces", 4,
     "Surface cache: finite diffuse surface vertices, including the cached surface. 1 = direct/emission only; "
     "each additional vertex is one coherent Jacobi gather. No SH feedback", 1, 8);
+// GI-01 / GI-10 (.rulebook/tasks/gi-local-light-emissive-coverage): the frame's local lights reach every GI
+// writer without the cache; the per-hit light selection is unbiased. Off by default: the default frame is
+// byte-identical (no record is bound without the cache).
+static auto* cv_GILocalLights = UZ_CVAR_BOOL("r.GI.LocalLights", false,
+    "GI local lights (GI-01): publish the frame's point / spot / rect lights to every GI writer without the surface "
+    "cache, so the SDF final gather, the deferred SDF reflections and the radiance-cache probes shade them at their hits "
+    "with field shadow traces, and the TLAS writers (DDGI, RT reflections, DXR gather) with shadow rays plus the hit "
+    "mesh's emission. With the cache on: its SDF consumers shade the list on a cache miss too. Off: nothing is bound "
+    "without the cache, the frame is unchanged");
+static auto* cv_GILocalLightsSdf = UZ_CVAR_INT("r.GI.LocalLights.SdfLights", 1,
+    "GI local lights: K, the lights an SDF-traced hit shades, one field shadow trace each (the reservoir selection is "
+    "unbiased for any K >= 1; more lights = less noise and one more sphere trace per light per hit)", 0, 16);
+static auto* cv_GILocalLightsMax = UZ_CVAR_INT("r.GI.LocalLights.MaxLights", 64,
+    "GI local lights: the most light records a GI hit scans. With more lights in the frame the record keeps the ones "
+    "that can give a receiver in the probe volume the most irradiance and drops the rest (the one truncation of the "
+    "path; 656 = every light of the LightingCB)", 1, 656);
+static auto* cv_GILocalLightsEmissive = UZ_CVAR_BOOL("r.GI.LocalLights.Emissive", true,
+    "GI local lights: the TLAS GI writers add the hit mesh's emission (the GI material table) without the surface "
+    "cache. The SDF-traced paths have no emissive source: the distance field stores distance and reflectance only");
+static auto* cv_GILocalLightsTopK = UZ_CVAR_BOOL("r.GI.LocalLights.TopK", false,
+    "GI local lights (GI-10 A/B): a hit keeps the K STRONGEST lights and drops the rest (the stage-2 rule, a biased "
+    "truncation) instead of the K-reservoir selection whose estimate is unbiased for every K. Applies to the surface "
+    "cache's writers too");
 
 namespace uz {
 
@@ -179,6 +203,17 @@ uint32_t SurfaceRadianceCache::IndirectFrames() {
 uint32_t SurfaceRadianceCache::Bounces() {
     return static_cast<uint32_t>(std::clamp(static_cast<int>(cv_SCBounces->value), 1, 8));
 }
+bool SurfaceRadianceCache::LocalLightsEnabled() { return cv_GILocalLights->value != 0.0f; }
+uint32_t SurfaceRadianceCache::SdfLocalLights() {
+    return static_cast<uint32_t>(std::clamp(static_cast<int>(cv_GILocalLightsSdf->value), 0,
+                                            static_cast<int>(surfacecache::kSurfaceCacheMaxLocalLights)));
+}
+uint32_t SurfaceRadianceCache::LocalLightsMax() {
+    return static_cast<uint32_t>(std::clamp(static_cast<int>(cv_GILocalLightsMax->value), 1,
+                                            static_cast<int>(surfacecache::kSurfaceCacheMaxLights)));
+}
+bool SurfaceRadianceCache::LocalLightsEmissive() { return cv_GILocalLightsEmissive->value != 0.0f; }
+bool SurfaceRadianceCache::LocalLightsTopK() { return cv_GILocalLightsTopK->value != 0.0f; }
 
 SurfaceRadianceCache::RelightSlice SurfaceRadianceCache::GetRelightSlice(uint32_t frameIndex) const noexcept {
     RelightSlice slice{};
@@ -248,6 +283,68 @@ uint32_t SurfaceCacheBuildLights(SurfaceCacheLightGPU* out, uint32_t capacity, c
     return n;
 }
 
+float SurfaceCacheLightRank(const SurfaceCacheLightGPU& light, Vec3 cameraPos, float giRadius) noexcept {
+    const float luminance = 0.2126f * light.colorR + 0.7152f * light.colorG + 0.0722f * light.colorB;
+    if (!(luminance > 0.0f) || !(light.radius > 0.0f)) return 0.0f;
+    float intensity = luminance;
+    if ((light.type & surfacecache::kSurfaceCacheLightTypeMask) == surfacecache::kSurfaceCacheLightTypeRect) {
+        // `right` / `up` carry the half extents: the rect's area is the scale of its form factor over d^2.
+        const float halfWidth  = std::sqrt(light.rightX * light.rightX + light.rightY * light.rightY + light.rightZ * light.rightZ);
+        const float halfHeight = std::sqrt(light.upX * light.upX + light.upY * light.upY + light.upZ * light.upZ);
+        intensity *= 4.0f * halfWidth * halfHeight;
+    }
+    const float dx = light.positionX - cameraPos.x;
+    const float dy = light.positionY - cameraPos.y;
+    const float dz = light.positionZ - cameraPos.z;
+    const float toRegion = std::max(std::sqrt(dx * dx + dy * dy + dz * dz) - std::max(giRadius, 0.0f), 0.0f);
+    if (toRegion > light.radius) return 0.0f;          // the range does not reach the region
+    const float d = std::max(toRegion, 100.0f);         // 1 m floor: inside the region the lights rank by intensity
+    return intensity / (d * d);
+}
+
+uint32_t SurfaceCacheRankLights(SurfaceCacheLightGPU* records, uint32_t count, uint32_t maxLights,
+                                Vec3 cameraPos, float giRadius) noexcept {
+    if (!records || count <= maxLights) return count;
+    if (maxLights == 0u) return 0u;
+    const uint32_t n = std::min(count, surfacecache::kSurfaceCacheMaxLights);
+    std::array<uint32_t, surfacecache::kSurfaceCacheMaxLights> order{};
+    std::array<float, surfacecache::kSurfaceCacheMaxLights>    rank{};
+    for (uint32_t i = 0; i < n; ++i) {
+        order[i] = i;
+        rank[i]  = SurfaceCacheLightRank(records[i], cameraPos, giRadius);
+    }
+    // The maxLights highest ranks; a tie keeps the earlier record (scan order: rects, points, spots).
+    std::nth_element(order.begin(), order.begin() + maxLights, order.begin() + n, [&](uint32_t a, uint32_t b) {
+        return rank[a] > rank[b] || (rank[a] == rank[b] && a < b);
+    });
+    std::array<bool, surfacecache::kSurfaceCacheMaxLights> keep{};
+    for (uint32_t i = 0; i < maxLights; ++i) keep[order[i]] = true;
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (keep[i]) records[kept++] = records[i];
+    }
+    return kept;
+}
+
+SurfaceCacheParamsGPU SurfaceCacheLightingRecord(uint32_t frame, uint32_t lightsSrv, uint32_t lightCount,
+                                                 uint32_t localLights, uint32_t sdfLocalLights,
+                                                 bool emissive, bool topK, Vec3 cameraPos) noexcept {
+    SurfaceCacheParamsGPU params{};          // every table field the sentinel / default, no stage 1-4 flag
+    params.frame       = frame;
+    params.refreshRate = 0;                  // no cell is ever readable: nothing to refresh
+    params.flags       = (emissive ? surfacecache::kSurfaceCacheFlagEmissive : 0u)
+                       | (topK ? surfacecache::kSurfaceCacheFlagLightsTopK : 0u);
+    const bool lights  = lightCount > 0u && lightsSrv != UINT32_MAX;
+    params.lightsSrv      = lights ? lightsSrv : UINT32_MAX;
+    params.lightCount     = lights ? lightCount : 0u;
+    params.localLights    = lights ? localLights : 0u;
+    params.sdfLocalLights = lights ? sdfLocalLights : 0u;
+    params.cameraPosX = cameraPos.x;
+    params.cameraPosY = cameraPos.y;
+    params.cameraPosZ = cameraPos.z;
+    return params;
+}
+
 SurfaceRadianceCache::~SurfaceRadianceCache() {
     DestroyResources();
 }
@@ -276,14 +373,56 @@ void SurfaceRadianceCache::DestroyResources() {
     m_lightingGeneration = 0;
     m_resolvedFrame = UINT32_MAX;
     m_initialized = false;
+    m_recordInitialized = false;
     m_clearPending = true;
     m_createFailed = false;
     m_lastStats = Stats{};
 }
 
+bool SurfaceRadianceCache::EnsureRecordResources(IRHIDevice* device) {
+    if (m_recordInitialized) return true;
+    if (m_createFailed || !device) return false;
+    m_device = device;
+    RHIBufferDesc paramsDesc{};
+    paramsDesc.sizeBytes = sizeof(SurfaceCacheParamsGPU);
+    paramsDesc.stride    = sizeof(SurfaceCacheParamsGPU);
+    paramsDesc.usage     = RHIBufferUsage::StructuredBuffer;
+    paramsDesc.memory    = RHIMemoryType::Upload;
+    paramsDesc.debugName = "SurfaceCache_Params";
+    // Stage 2: the frame's light records, ringed like the params (an upload-heap structured buffer).
+    RHIBufferDesc lightsDesc{};
+    lightsDesc.sizeBytes = uint64_t(surfacecache::kSurfaceCacheMaxLights) * sizeof(SurfaceCacheLightGPU);
+    lightsDesc.stride    = sizeof(SurfaceCacheLightGPU);
+    lightsDesc.usage     = RHIBufferUsage::StructuredBuffer;
+    lightsDesc.memory    = RHIMemoryType::Upload;
+    lightsDesc.debugName = "SurfaceCache_Lights";
+    bool ok = true;
+    for (uint32_t i = 0; i < kParamsRingFrames && ok; ++i) {
+        m_params[i] = device->CreateBuffer(paramsDesc);
+        ok = m_params[i].IsValid();
+        if (ok) m_paramsSrv[i] = device->GetBufferSRVIndex(m_params[i]);
+        ok = ok && m_paramsSrv[i] != UINT32_MAX;
+        if (ok) {
+            m_lights[i] = device->CreateBuffer(lightsDesc);
+            ok = m_lights[i].IsValid();
+            if (ok) m_lightsSrv[i] = device->GetBufferSRVIndex(m_lights[i]);
+            ok = ok && m_lightsSrv[i] != UINT32_MAX;
+        }
+    }
+    if (!ok) {
+        UZ_LOG(Renderer, Error, "SurfaceCache: binding record / light buffer creation failed; the GI lighting record and the cache stay off");
+        DestroyResources();
+        m_createFailed = true;
+        return false;
+    }
+    m_recordInitialized = true;
+    return true;
+}
+
 bool SurfaceRadianceCache::EnsureResources(IRHIDevice* device) {
     if (m_initialized) return true;
     if (m_createFailed || !device || !m_rgStates) return false;
+    if (!EnsureRecordResources(device)) return false;
     m_device = device;
     m_entriesLog2 = static_cast<uint32_t>(std::clamp(static_cast<int>(cv_SCEntriesLog2->value), 16, 22));
     const uint64_t entries = 1ull << m_entriesLog2;
@@ -315,36 +454,12 @@ bool SurfaceRadianceCache::EnsureResources(IRHIDevice* device) {
     desc.debugName = "SurfaceCache_Stats";
     m_stats = device->CreateBuffer(desc);
 
-    RHIBufferDesc paramsDesc{};
-    paramsDesc.sizeBytes = sizeof(SurfaceCacheParamsGPU);
-    paramsDesc.stride    = sizeof(SurfaceCacheParamsGPU);
-    paramsDesc.usage     = RHIBufferUsage::StructuredBuffer;
-    paramsDesc.memory    = RHIMemoryType::Upload;
-    paramsDesc.debugName = "SurfaceCache_Params";
     RHIBufferDesc readbackDesc{};
     readbackDesc.sizeBytes = kStatsBytes;
     readbackDesc.memory    = RHIMemoryType::Readback;
     readbackDesc.debugName = "SurfaceCache_StatsReadback";
-    // Stage 2: the frame's light records, ringed like the params (an upload-heap structured buffer).
-    RHIBufferDesc lightsDesc{};
-    lightsDesc.sizeBytes = uint64_t(surfacecache::kSurfaceCacheMaxLights) * sizeof(SurfaceCacheLightGPU);
-    lightsDesc.stride    = sizeof(SurfaceCacheLightGPU);
-    lightsDesc.usage     = RHIBufferUsage::StructuredBuffer;
-    lightsDesc.memory    = RHIMemoryType::Upload;
-    lightsDesc.debugName = "SurfaceCache_Lights";
+    // The binding record and light rings were created by EnsureRecordResources above.
     bool ok = m_keys.IsValid() && m_accum.IsValid() && m_resolved.IsValid() && m_stats.IsValid() && m_surface.IsValid();
-    for (uint32_t i = 0; i < kParamsRingFrames && ok; ++i) {
-        m_params[i] = device->CreateBuffer(paramsDesc);
-        ok = m_params[i].IsValid();
-        if (ok) m_paramsSrv[i] = device->GetBufferSRVIndex(m_params[i]);
-        ok = ok && m_paramsSrv[i] != UINT32_MAX;
-        if (ok) {
-            m_lights[i] = device->CreateBuffer(lightsDesc);
-            ok = m_lights[i].IsValid();
-            if (ok) m_lightsSrv[i] = device->GetBufferSRVIndex(m_lights[i]);
-            ok = ok && m_lightsSrv[i] != UINT32_MAX;
-        }
-    }
     for (uint32_t i = 0; i < kReadbackRingFrames && ok; ++i) {
         m_readback[i] = device->CreateBuffer(readbackDesc);
         ok = m_readback[i].IsValid();
@@ -361,9 +476,7 @@ bool SurfaceRadianceCache::EnsureResources(IRHIDevice* device) {
     }
     if (!ok) {
         UZ_LOG(Renderer, Error, "SurfaceCache: buffer creation failed (entriesLog2={}); the cache stays off", m_entriesLog2);
-        m_createFailed = true;
-        m_initialized = true;      // so DestroyResources releases what was created
-        DestroyResources();
+        DestroyResources();        // releases the rings too: a failed table is a failed cache
         m_createFailed = true;
         return false;
     }
@@ -537,22 +650,30 @@ bool SurfaceRadianceCache::Resolve(IRHICommandList* cmd, const FrameInputs& in) 
     params.generation  = m_generation;
     params.refreshRate = static_cast<uint32_t>(std::clamp(static_cast<int>(cv_SCRefresh->value), 0, 1024));
     // Stage 2: the frame's light records (rebuilt every frame while the cache is on: the records are
-    // small and the LightingCB is already hashed here) and the hit's emission.
-    const uint32_t localLights = LocalLights();
+    // small and the LightingCB is already hashed here) and the hit's emission. GI-01 (`r.GI.LocalLights`
+    // with the cache on): the SDF consumers shade the list on a cache miss too (K = `.SdfLights`) and the
+    // list is ranked and capped (`.MaxLights`); GI-10: the writers' selection is the reservoir one unless
+    // `.TopK` asks for the stage-2 truncation.
+    const uint32_t localLights    = LocalLights();
+    const bool     giLocalLights  = LocalLightsEnabled();
+    const uint32_t sdfLocalLights = giLocalLights ? SdfLocalLights() : 0u;
     uint32_t lightCount = 0;
-    if (localLights > 0u) {
+    if (localLights > 0u || sdfLocalLights > 0u) {
         if (auto* records = static_cast<SurfaceCacheLightGPU*>(in.device->MapBuffer(m_lights[slot]))) {
             lightCount = SurfaceCacheBuildLights(records, surfacecache::kSurfaceCacheMaxLights, in.lighting,
                                                  in.rectLights, in.rectLightCount);
+            if (giLocalLights) lightCount = SurfaceCacheRankLights(records, lightCount, LocalLightsMax(), in.cameraPos, in.giRadius);
             in.device->UnmapBuffer(m_lights[slot]);
         }
     }
-    params.lightsSrv   = lightCount > 0u ? m_lightsSrv[slot] : UINT32_MAX;
-    params.lightCount  = lightCount;
-    params.localLights = lightCount > 0u ? localLights : 0u;
-    m_lastLightCount   = lightCount;
-    m_lastLocalLights  = params.localLights;
+    params.lightsSrv      = lightCount > 0u ? m_lightsSrv[slot] : UINT32_MAX;
+    params.lightCount     = lightCount;
+    params.localLights    = lightCount > 0u ? localLights : 0u;
+    params.sdfLocalLights = lightCount > 0u ? sdfLocalLights : 0u;
+    m_lastLightCount      = lightCount;
+    m_lastLocalLights     = params.localLights;
     if (EmissiveEnabled()) params.flags |= surfacecache::kSurfaceCacheFlagEmissive;
+    if (LocalLightsTopK()) params.flags |= surfacecache::kSurfaceCacheFlagLightsTopK;
     // Stage 3: the SDF consumers' switches and the camera of the level rule (D3) for the consumers
     // that bind no PerFrameCB (the radiance-cache trace, the DDGI trace, the feed).
     if (SdfReadsEnabled())  params.flags |= surfacecache::kSurfaceCacheFlagSdfReads;
@@ -628,6 +749,36 @@ bool SurfaceRadianceCache::Resolve(IRHICommandList* cmd, const FrameInputs& in) 
     m_rgStates->UavBarrier(cmd, m_surface);
     m_rgStates->Transition(cmd, m_resolved, RHIResourceState::ShaderResource);
     m_resolvedFrame = in.frameIndex;
+    return true;
+}
+
+bool SurfaceRadianceCache::PublishLightingRecord(const FrameInputs& in) {
+    if (!in.device || !LocalLightsEnabled()) return false;
+    if (!EnsureRecordResources(in.device)) return false;
+    const uint32_t slot = in.frameIndex % kParamsRingFrames;
+    // The frame's light records, ranked and capped: the SDF consumers scan every record per hit.
+    uint32_t lightCount = 0;
+    if (auto* records = static_cast<SurfaceCacheLightGPU*>(in.device->MapBuffer(m_lights[slot]))) {
+        lightCount = SurfaceCacheBuildLights(records, surfacecache::kSurfaceCacheMaxLights, in.lighting,
+                                             in.rectLights, in.rectLightCount);
+        lightCount = SurfaceCacheRankLights(records, lightCount, LocalLightsMax(), in.cameraPos, in.giRadius);
+        in.device->UnmapBuffer(m_lights[slot]);
+    }
+    const bool emissive = LocalLightsEmissive();
+    if (lightCount == 0u && !emissive) return false;   // nothing to shade: no record, the consumers unchanged
+    const SurfaceCacheParamsGPU params = SurfaceCacheLightingRecord(in.frameIndex, m_lightsSrv[slot], lightCount,
+                                                                    LocalLights(), SdfLocalLights(), emissive,
+                                                                    LocalLightsTopK(), in.cameraPos);
+    void* mapped = in.device->MapBuffer(m_params[slot]);
+    if (!mapped) {
+        UZ_LOG(Renderer, Error, "SurfaceCache: lighting record map failed (frame {})", in.frameIndex);
+        return false;
+    }
+    std::memcpy(mapped, &params, sizeof(params));
+    in.device->UnmapBuffer(m_params[slot]);
+    m_lastLightCount  = lightCount;
+    m_lastLocalLights = params.localLights;
+    m_resolvedFrame   = in.frameIndex;
     return true;
 }
 

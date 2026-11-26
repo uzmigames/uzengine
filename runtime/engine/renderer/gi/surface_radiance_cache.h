@@ -40,6 +40,18 @@
 /// The drained accumulator is temporary previous-iteration/previous-frame storage, restored
 /// before consumers. No additional allocation; table storage remains 88 MiB at 2^20.
 ///
+/// GI-01 / GI-10 (`r.GI.LocalLights`, .rulebook/tasks/gi-local-light-emissive-coverage): the binding
+/// record doubles as the GI lighting record. With the cache off and the switch on, `PublishLightingRecord`
+/// uploads the record with the table unbound (every table field the sentinel, no stage 1-4 flag) and the
+/// light list, K for the TLAS writers (`.LocalLights`), K for the SDF consumers (`.SdfLights`) and the
+/// emissive flag (`.Emissive`) set, allocating only the record and light rings (no table). Every GI
+/// writer that binds the record then shades the frame's local lights exactly as on a cache miss: the
+/// TLAS writers with shadow rays (and the hit's emission), the SDF final gather, the deferred SDF
+/// reflections and the radiance-cache probes with field shadow traces. The light records are ranked
+/// and capped (`.MaxLights`, `SurfaceCacheRankLights`) and a hit's K lights come from a weighted
+/// reservoir selection (unbiased for every K; `.TopK` keeps the stage-2 truncation for A/B).
+/// @ref docs/specs/rendering/gi-local-light-coverage.md
+///
 /// # Thread Safety
 /// NOT thread-safe. All methods must be called from the render thread.
 ///
@@ -94,7 +106,7 @@ struct SurfaceCacheParamsGPU {
     float    cameraPosX  = 0.0f;         ///< [20] Stage 3: the frame's camera position (the level rule D3 for every consumer).
     float    cameraPosY  = 0.0f;         ///< [21]
     float    cameraPosZ  = 0.0f;         ///< [22]
-    float    _pad2       = 0.0f;         ///< [23]
+    uint32_t sdfLocalLights = 0;         ///< [23] GI-01: K for the SDF consumers (field shadow traces at an SDF hit; 0 = none).
 };
 static_assert(sizeof(SurfaceCacheParamsGPU) == 96, "SurfaceCacheParamsGPU mirrors SurfaceCacheParams (96 bytes)");
 
@@ -123,6 +135,29 @@ static_assert(sizeof(SurfaceCacheLightGPU) == 80, "SurfaceCacheLightGPU mirrors 
 /// `lighting` / `rectLights` may be null (none of that kind). Returns the record count.
 [[nodiscard]] uint32_t SurfaceCacheBuildLights(SurfaceCacheLightGPU* out, uint32_t capacity, const LightingCB* lighting,
                                                const RectLightData* rectLights, uint32_t rectLightCount) noexcept;
+
+/// GI-01 (`r.GI.LocalLights.MaxLights`): the rank of a light record for the cap below - the most irradiance
+/// it can give a receiver inside the GI region, the sphere of `giRadius` around `cameraPos` (the probe
+/// volume GI hits lie in): its emitted intensity (the colour's luminance; a rect's times its area, the
+/// scale of its form factor) over the squared distance from the light to the region (zero inside it,
+/// floored at 1 m), and 0 when the light's range does not reach the region.
+[[nodiscard]] float SurfaceCacheLightRank(const SurfaceCacheLightGPU& light, Vec3 cameraPos, float giRadius) noexcept;
+
+/// GI-01: keeps the `maxLights` highest-ranked records (`SurfaceCacheLightRank`) in place and in scan order
+/// and drops the rest; with at most `maxLights` records nothing changes. Returns the kept count. This cap
+/// is the one truncation of the GI local-light path (the per-hit selection below it is unbiased); it bounds
+/// the per-hit scan of the hit-heavy SDF consumers.
+[[nodiscard]] uint32_t SurfaceCacheRankLights(SurfaceCacheLightGPU* records, uint32_t count, uint32_t maxLights,
+                                              Vec3 cameraPos, float giRadius) noexcept;
+
+/// GI-01: the binding record published WITHOUT the cache (`r.GI.LocalLights` with `r.GI.SurfaceCache` off).
+/// Every table field keeps the struct's sentinel / default and no stage 1-4 flag is set, so a consumer's
+/// `SurfaceCacheQuery` / `SurfaceCacheUpdate*` find no cell and it shades inline; the record carries the
+/// light list (sentinel SRV and K = 0 when `lightCount` is 0), K for the TLAS writers and the SDF
+/// consumers, the emissive flag (the TLAS writers add the hit's emission), the GI-10 A/B flag and the camera.
+[[nodiscard]] SurfaceCacheParamsGPU SurfaceCacheLightingRecord(uint32_t frame, uint32_t lightsSrv, uint32_t lightCount,
+                                                                uint32_t localLights, uint32_t sdfLocalLights,
+                                                                bool emissive, bool topK, Vec3 cameraPos) noexcept;
 
 /// Root constants at b0 of `surface_cache_feed_cs.hlsl` (stage 3; 5 DWORDs of the 20-DWORD budget).
 struct SurfaceCacheFeedRootConstants {
@@ -226,8 +261,24 @@ public:
     [[nodiscard]] static uint32_t SdfLodBias();
     [[nodiscard]] static bool DdgiEnabled();
     [[nodiscard]] static uint32_t FeedRays();
+    /// GI-01 / GI-10 switches, read every frame: `r.GI.LocalLights` (the record is published without the
+    /// cache), `.SdfLights` (K for the SDF consumers, [0, kSurfaceCacheMaxLocalLights]), `.MaxLights` (the
+    /// record cap, [1, kSurfaceCacheMaxLights]), `.Emissive` (the TLAS writers add the hit's emission
+    /// without the cache) and `.TopK` (the stage-2 K-strongest truncation instead of the reservoir selection).
+    [[nodiscard]] static bool LocalLightsEnabled();
+    [[nodiscard]] static uint32_t SdfLocalLights();
+    [[nodiscard]] static uint32_t LocalLightsMax();
+    [[nodiscard]] static bool LocalLightsEmissive();
+    [[nodiscard]] static bool LocalLightsTopK();
     /// True when any SDF consumer binds the record this frame (reads or writes on).
     [[nodiscard]] static bool SdfConsumersBound() { return SdfReadsEnabled() || SdfWritesEnabled(); }
+    /// GI-01: true when the SDF consumers take the published record for either of its parts - the cache's
+    /// cells (the stage-3 switches above) or the GI local-light list (`r.GI.LocalLights`). Whether a record
+    /// was published this frame at all is `GetParamsSrv`'s answer (the sentinel otherwise), so with the
+    /// cache off and the switch off nothing is bound although the stage-3 switches default on.
+    [[nodiscard]] static bool SdfConsumersUseRecord() { return SdfConsumersBound() || LocalLightsEnabled(); }
+    /// GI-01: the same for the DDGI trace - `.DDGI` (the cells) or the GI local-light list.
+    [[nodiscard]] static bool DdgiConsumerBound() { return DdgiEnabled() || LocalLightsEnabled(); }
     /// Stage 4 switches, read every frame: `r.GI.SurfaceCache.Relight` (the scheduled relight),
     /// `.RelightSlices` (frames to relight every live cell once, clamped to [1, 64]), `.MultiBounce`
     /// (the cell-indirect gather), `.IndirectRays` (cosine rays per cell per visit, [0, 16]; 0 = no
@@ -277,6 +328,10 @@ public:
         /// Stage 3: the frame's camera position (PerFrameCB::cameraPos), the level rule's reference
         /// for every consumer through the record.
         Vec3                 cameraPos{};
+        /// GI-01: the radius (cm) around `cameraPos` of the volume GI hits lie in (the radiance-cache probe
+        /// grid's half-diagonal), the region `SurfaceCacheRankLights` ranks the light records against;
+        /// 0 = unknown (the records rank by their distance to the camera).
+        float                giRadius = 0.0f;
     };
 
     /// The resolve pass's body: creates the table on first use, applies the invalidation policy,
@@ -286,9 +341,18 @@ public:
     /// not be created or the pipeline is unavailable.
     bool Resolve(IRHICommandList* cmd, const FrameInputs& in);
 
-    /// The binding record SRV of frame `frameIndex` (UINT32_MAX unless `Resolve` ran this frame).
+    /// GI-01 (`r.GI.LocalLights` with the cache off): publishes this frame's binding record without the
+    /// table (`SurfaceCacheLightingRecord`) and the frame's light records, ranked and capped
+    /// (`SurfaceCacheRankLights`, `.MaxLights`), allocating only the record and light rings. Needs
+    /// `in.device`, `in.frameIndex`, the lights and the camera of `FrameInputs`; no command list (the rings
+    /// are upload-heap buffers read as SRVs). Returns false and binds nothing when the switch is off, when
+    /// there is nothing to shade (no light record and emission off) or when the buffers could not be created.
+    bool PublishLightingRecord(const FrameInputs& in);
+
+    /// The binding record SRV of frame `frameIndex` (UINT32_MAX unless `Resolve` or
+    /// `PublishLightingRecord` ran this frame).
     [[nodiscard]] uint32_t GetParamsSrv(uint32_t frameIndex) const noexcept {
-        return (m_initialized && m_resolvedFrame == frameIndex) ? m_paramsSrv[frameIndex % kParamsRingFrames] : UINT32_MAX;
+        return (m_recordInitialized && m_resolvedFrame == frameIndex) ? m_paramsSrv[frameIndex % kParamsRingFrames] : UINT32_MAX;
     }
 
     /// Before a consumer dispatch: UAV barriers on the buffers the resolve wrote (they stay in
@@ -337,6 +401,8 @@ public:
     static constexpr uint32_t kReadbackRingFrames = kReadbackFrameLag + 1;
 
 private:
+    /// The record and light rings alone (the GI lighting record's needs); `EnsureResources` adds the table.
+    bool EnsureRecordResources(IRHIDevice* device);
     bool EnsureResources(IRHIDevice* device);
     void QueueStatsReadback(IRHICommandList* cmd, uint32_t frameIndex);
     void ReadStats(uint32_t frameIndex);
@@ -370,7 +436,8 @@ private:
     uint64_t m_lastLightingHash = 0;
     float    m_lastCellSize = 0.0f;
     float    m_lastLodDistance = 0.0f;
-    bool     m_initialized = false;
+    bool     m_initialized = false;            ///< The table exists (`EnsureResources`).
+    bool     m_recordInitialized = false;      ///< The record and light rings exist (`EnsureRecordResources`; implied by the table).
     bool     m_clearPending = true;
     bool     m_createFailed = false;
     bool     m_entriesChangeLogged = false;
