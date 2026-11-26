@@ -268,6 +268,30 @@ float3 SdfReflectionLocalLightIrradianceOverPi(SdfReflectionScene scene, Surface
     return sum;
 }
 
+/// GI-04: the far bound of the sun (directional) shadow march from `origin` along `direction` - the
+/// distance at which the ray leaves the coarsest valid clipmap. The field holds no occluder beyond
+/// that, so a longer march could only spend steps (outside every clipmap SampleSdfRayDistances
+/// returns 65504 per step, and a march bounded by the TLAS writers' 1e7 would exhaust `traceSteps`
+/// and read as shadowed); the GI trace distance, the bound before this, ignored every occluder
+/// between the two - a building, a cliff - and sun-lit the GI under it. Never below
+/// `scene.traceDistance`, so no march is shorter than it was. Slab exit of each clipmap box; a zero
+/// direction component never leaves its slab.
+float SdfSunShadowDistance(SdfReflectionScene scene, float3 origin, float3 direction) {
+    float farthest = scene.traceDistance;
+    const float3 safeDirection = float3(abs(direction.x) > 1e-6 ? direction.x : 1e-6,
+                                        abs(direction.y) > 1e-6 ? direction.y : 1e-6,
+                                        abs(direction.z) > 1e-6 ? direction.z : 1e-6);
+    [unroll] for (uint cascade = 0; cascade < 4; ++cascade) {
+        const float4 clipmap = scene.clipmaps[cascade];
+        if (scene.clipmapSrv[cascade] == 0xffffffffu || clipmap.w <= 0.0) continue;
+        const float3 tLower = (clipmap.xyz - clipmap.w - origin) / safeDirection;
+        const float3 tUpper = (clipmap.xyz + clipmap.w - origin) / safeDirection;
+        const float3 tFar = max(tLower, tUpper);
+        farthest = max(farthest, min(tFar.x, min(tFar.y, tFar.z)));
+    }
+    return farthest;
+}
+
 /// The single hit-shading point of every SDF consumer (the final gather, ReSTIR GI, the deferred
 /// SDF reflections): the field's gradient normal, the sun with a field shadow trace, the clipmap's
 /// per-mesh-average reflectance and the radiance-cache probe irradiance.
@@ -305,7 +329,10 @@ float3 ShadeSdfReflectionHit(SdfReflectionScene scene, float3 position, float3 r
     float ndl = saturate(dot(normal, scene.sunDirection));
     float visibility = 0.0;
     if (ndl > 0.0 && any(scene.sunColor > 0.0)) {
-        visibility = TraceSdfRay(scene, origin, scene.sunDirection, scene.traceDistance, 2u, normal) == -1.0 ? 1.0 : 0.0;
+        // GI-04: the shadow march runs to the edge of the field (SdfSunShadowDistance), not to the
+        // GI trace distance.
+        visibility = TraceSdfRay(scene, origin, scene.sunDirection,
+                                 SdfSunShadowDistance(scene, origin, scene.sunDirection), 2u, normal) == -1.0 ? 1.0 : 0.0;
     }
     float3 albedo = saturate(SampleSdfReflectionSurface(scene, position).gba);
     // GI-01: the frame's local lights wherever the sun is shaded inline (a cache miss, DirectMode 1; a

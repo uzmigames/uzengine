@@ -377,6 +377,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
     const bool inlineSun = !cacheHit || cacheRefresh || (cache.flags & kSurfaceCacheFlagDirectInline) != 0u;
 
     // ── Direct sun with a shadow ray (the DDGI writer's / path tracer's NEE) ─────────────
+    // GI-04: the shadow ray runs to kDirectionalShadowRayTMax; `rayMaxDistance` bounds the
+    // reflection ray, not the sun's visibility along the scene.
     const float3 L   = normalize(float3(lightDirX, lightDirY, lightDirZ));
     const float  NdL = max(dot(hitN, L), 0.0);
     float visibility = 0.0;
@@ -385,7 +387,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
         shadowRay.Origin    = hitP + hitN * kReflectionSurfaceBias;
         shadowRay.Direction = L;
         shadowRay.TMin      = kReflectionRayTMin;
-        shadowRay.TMax      = rayMaxDistance;
+        shadowRay.TMax      = kDirectionalShadowRayTMax;
 
         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> sq;
         sq.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFF, shadowRay);

@@ -3,7 +3,9 @@
 #include "constant_buffers.h"
 #include "render_graph_types.h"
 #include "nrd_denoiser.h"
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <vector>
@@ -158,6 +160,56 @@ inline bool RestirHistoryValid(const RestirHistoryInputs& in) {
         && in.sceneDirtyFlags == 0u && in.resetGeneration == in.previousResetGeneration
         && in.transportSignature == in.previousTransportSignature;
 }
+
+// GI-09: stall-free growth of the pass's GPU buffers. The app records frame N only after waiting on
+// frame fence N % kPathTracerFrameSlots (Application::kFramesInFlight = 3, application.cpp), so frame
+// N - 3 has completed on the graphics queue when frame N starts - the contract the renderer's
+// triple-buffered instance ring and its kStagingRetireFrames buckets already rest on. Two uses:
+//  * a buffer referenced only by frame slot N % 3 (the per-slot upload tables: materials, directional
+//    lights, light BVH, volume grids) is referenced by no in-flight frame when slot N % 3 is recorded
+//    again, so the slot's old buffer is destroyed outright when it grows - no WaitIdle;
+//  * a buffer every frame references (reservoirs, accumulation, the readback histogram) is retired
+//    under the frame that replaces it and destroyed once kPathTracerFrameSlots frames have passed.
+// Pure bookkeeping, so the rule is unit-testable without a device (test_gi_temporal_sampling.cpp).
+static constexpr uint32_t kPathTracerFrameSlots = 3u;
+
+/// The capacity a growing buffer is re-created with: at least `needed`, and at least double the
+/// current capacity, so a count that creeps up (streaming) re-creates the buffer O(log n) times
+/// instead of once per new element.
+inline uint32_t GrownCapacity(uint32_t current, uint32_t needed) {
+    const uint32_t doubled = current > UINT32_MAX / 2u ? UINT32_MAX : current * 2u;
+    return std::max(needed, doubled);
+}
+
+/// Frames-in-flight-aged retire queue for GPU resource handles. `Retire` parks a handle under the
+/// frame that stopped referencing it; `Collect(frame, destroy)` destroys every handle retired
+/// kPathTracerFrameSlots or more frames earlier (the frame fence covers them) and keeps the rest,
+/// whatever the order of Retire and Collect within a frame; `Drain` destroys everything (shutdown,
+/// after a WaitIdle).
+template <typename Handle>
+struct FrameRetireQueue {
+    struct Entry { Handle handle; uint32_t frameIndex; };
+    std::vector<Entry> entries;
+
+    void Retire(Handle handle, uint32_t frameIndex) {
+        if (handle.IsValid()) entries.push_back({handle, frameIndex});
+    }
+    template <typename Destroy>
+    void Collect(uint32_t frameIndex, Destroy&& destroy) {
+        size_t kept = 0;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (frameIndex - entries[i].frameIndex >= kPathTracerFrameSlots) destroy(entries[i].handle);
+            else entries[kept++] = entries[i];
+        }
+        entries.resize(kept);
+    }
+    template <typename Destroy>
+    void Drain(Destroy&& destroy) {
+        for (auto& entry : entries) destroy(entry.handle);
+        entries.clear();
+    }
+    size_t Pending() const { return entries.size(); }
+};
 
 // Mirrors GISample / GIReservoir / RestirGIRoot in include/restir_gi.hlsli:
 // the one-bounce secondary vertex with its own material and single NEE light

@@ -10,6 +10,7 @@
 #endif
 
 static const uint kGITraceSentinelSrv = 0xffffffffu;
+#include "../common/constants.hlsli"   // kDirectionalShadowRayTMax (GI-04)
 #define linearClamp UZ_SDF_REFLECTION_SAMPLER
 #include "gi_hit_material.hlsli"
 #undef linearClamp
@@ -20,13 +21,15 @@ static const uint kGITraceSentinelSrv = 0xffffffffu;
 static const float kGatherDxrBias = 0.05;
 static const float kGatherDxrTMin = 0.01;
 
+/// GI-04: the sun shadow ray runs to kDirectionalShadowRayTMax, not the gather's trace distance -
+/// an occluder beyond the GI segment (a building, an overhang) still shadows the hit.
 float GatherDxrSunVisibility(SdfReflectionScene scene, float3 position, float3 normal) {
     RaytracingAccelerationStructure tlas = ResourceDescriptorHeap[g_gatherTlasSrv];
     RayDesc ray;
     ray.Origin = position + normal * kGatherDxrBias;
     ray.Direction = scene.sunDirection;
     ray.TMin = kGatherDxrTMin;
-    ray.TMax = scene.traceDistance;
+    ray.TMax = kDirectionalShadowRayTMax;
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
              RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
     query.TraceRayInline(tlas, RAY_FLAG_NONE, 0xff, ray);

@@ -35,6 +35,26 @@ struct RestirCameraHistory {
     float4 cameraPos;
     uint cameraMoved; uint3 padding;
 };
+// The pixel last frame's reservoir of this primary hit lives at: the same pixel while the camera
+// did not move; otherwise `position` reprojected through last frame's view-projection (static
+// geometry - a moved object fails the caller's surface gate instead). False when the point was
+// behind last frame's camera or off its screen. Shared by the DI and GI temporal passes (GI-06:
+// the GI pass read `previous[index]` whatever the camera did, so its history survived only a
+// static camera).
+bool RestirHistoryPixel(RestirCameraHistory camera, float3 position, int2 pixel, uint width, uint height,
+                        out int2 historyPixel) {
+    historyPixel = pixel;
+    if (camera.cameraMoved == 0u) return true;
+    float4 clip = position.x * camera.viewProjRow0 + position.y * camera.viewProjRow1
+                + position.z * camera.viewProjRow2 + camera.viewProjRow3;
+    if (clip.w <= 0.0) return false;
+    float2 ndc = clip.xy / clip.w;
+    // Inverse of the raygen mapping: uv = (pixel + 0.5 + jitter) / size,
+    // ndc = (2 uv.x - 1, 1 - 2 uv.y).
+    float2 uv = float2(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);
+    historyPixel = int2(floor(uv * float2(width, height)));
+    return all(historyPixel >= 0) && historyPixel.x < int(width) && historyPixel.y < int(height);
+}
 void RestirSetSurface(inout Reservoir r, RestirSurface s) {
     r.surfacePosition = s.position; r.surfaceNormal = s.normal;
     r.surfaceView = s.view; r.surfaceRoughness = s.roughness;

@@ -30,7 +30,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     float3 N = OctDecode(normalTex.Load(int3(fullPx, 0)).rg);
     float3 worldPos = SurfacePosition(fullPx, depth, fullSize);
-    float3 geometricNormal = SurfaceGeometricNormal(depthTex, fullPx, fullSize, depth, worldPos);
+    // GI-18: the gather's own reconstruction (ssgi_trace_cs.hlsl), which retries the four one-pixel
+    // triangles where the two-pixel derivative crosses an edge, so r.GI.ReSTIR marks the same receivers
+    // unsupported as the plain gather does. Identical to SurfaceGeometricNormal unless the gather
+    // rejects unavailable samples (sdfSampleRotation's high bit), when the retry exists.
+    float3 geometricNormal = SurfaceGatherGeometricNormal(depthTex, fullPx, fullSize, depth, worldPos, N);
     SdfReflectionScene scene = BuildSurfaceScene();
     float3 origin;
     bool resolved = ResolveSdfRayOrigin(scene, worldPos, geometricNormal, origin);

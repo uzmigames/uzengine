@@ -138,7 +138,7 @@ struct SSGIRestirRootConstants {
     uint32_t spatialSamples;
     uint32_t spatialRadiusBits;
     uint32_t surfaceCacheParamsSrv;   ///< Phase D stage 3 (the former reserved0): StructuredBuffer<SurfaceCacheParams> SRV, UINT32_MAX = no cache.
-    uint32_t reserved1;
+    uint32_t velocitySrv;             ///< GI-05 (the former reserved1): GBuffer velocity SRV for r.SSGI.TemporalVelocity, UINT32_MAX = static reprojection.
 };
 static_assert(sizeof(SSGIRestirRootConstants) == 64, "SSGIRestirRoot is 16 root DWORDs");
 

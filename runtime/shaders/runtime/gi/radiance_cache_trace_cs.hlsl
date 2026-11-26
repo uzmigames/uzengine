@@ -787,7 +787,12 @@ void main(uint3 DTid : SV_DispatchThreadID) {
                 float visibility = 0.0;
                 if (NdL > 0.0 && dot(N, -dir) > 0.0) {
                     float3 shadowOrigin = hitPosition + N * (2.0 * kSurfaceEpsilon);
-                    visibility = TraceGDF(shadowOrigin, L, maxTraceDistance) == -1.0 ? 1.0 : 0.0;
+                    // GI-04: the sun shadow march runs to the edge of the field, not to the grid
+                    // diameter that let every occluder beyond it sun-light the hit. Outside every
+                    // cascade SampleGdfDistance returns 1e9, so the march escapes (-1) on the first
+                    // step after it leaves the coarsest clipmap whatever bound >= that step is used;
+                    // the TLAS writers' kDirectionalShadowRayTMax (1e7 cm) is that bound here too.
+                    visibility = TraceGDF(shadowOrigin, L, kDirectionalShadowRayTMax) == -1.0 ? 1.0 : 0.0;
                 }
                 float3 sunRad = float3(lightColorR, lightColorG, lightColorB)
                               * lightIntensity * NdL * visibility;
