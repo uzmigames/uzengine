@@ -9,8 +9,11 @@
 #include "../material/brdf.hlsli"
 #include "../material/diffuse.hlsli"
 #include "light_types.hlsli"
-#ifdef UZ_RECT_LIGHTS
+// ltc.hlsli is included unconditionally: surface_cache_light_select.hlsli (reached through the GI-01
+// gather, every permutation) includes it too, and uzembed inlines each include once (#ifdef-blind),
+// so an #ifdef-guarded include here leaves the stock permutation without LtcEvaluate.
 #include "ltc.hlsli"
+#ifdef UZ_RECT_LIGHTS
 #ifdef UZ_AREA_LIGHT_SHADOWS
 #include "area_light_shadows.hlsli"
 #endif
