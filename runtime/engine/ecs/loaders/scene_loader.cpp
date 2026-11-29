@@ -158,6 +158,13 @@ static std::vector<std::pair<std::string, float>> ResolveSceneCVarOverrides(
 
 namespace {
 
+// Retain authored Euler angles while the rotation is unchanged. Repeated
+// quaternion/Euler conversions otherwise introduce drift (and lose winding).
+struct SceneRotationSource {
+    Quat rotation;
+    Vec3 degrees;
+};
+
 /// Reads a 3-element float array from a JSON value into x/y/z.
 ///
 /// Returns `{defaultX, defaultY, defaultZ}` if the key is absent, not an array,
@@ -236,6 +243,8 @@ void ParseTransformComponent(World& world,
                                    rotDeg.y * kDegToRad,
                                    rotDeg.z * kDegToRad));
     sc.SetScale(scale);
+    world.GetRegistry().emplace<SceneRotationSource>(
+        enttEntity, SceneRotationSource{sc.GetRotation(), rotDeg});
 }
 
 /// Parses the `"script"` component JSON and emplaces a `CScript`.
@@ -527,6 +536,20 @@ void ParseMeshComponent(World& world,
     auto enttEntity = static_cast<entt::entity>(static_cast<uint32_t>(entity.id));
     auto& mesh = world.GetRegistry().emplace<StaticMeshComponent>(enttEntity);
     mesh.meshPath = asset;
+    mesh.lightmapped = ReadBool(comp, "lightmapped", false);
+    float scaleBias[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+    if (comp.contains("lightmapScaleBias")) {
+        const auto count = ReadFloatArray(comp, "lightmapScaleBias", scaleBias, 4, 0.0f);
+        if (count != 4) {
+            CountLoadWarning();
+            scaleBias[0] = scaleBias[1] = 1.0f;
+            scaleBias[2] = scaleBias[3] = 0.0f;
+        }
+    }
+    mesh.lightmapScaleX = scaleBias[0];
+    mesh.lightmapScaleY = scaleBias[1];
+    mesh.lightmapBiasX = scaleBias[2];
+    mesh.lightmapBiasY = scaleBias[3];
 
     // ── LOD mesh paths (LOD1..LOD7) ─────────────────────────────────────
     // Keys "lod1" through "lod7" map to lodMeshPaths[0..6].
@@ -940,6 +963,7 @@ void ParseMaterialComponent(World& world,
     if (uzmatTwoSided) {
         mat->twoSided = true;
     }
+    mat->twoSided = ReadBool(comp, "twoSided", mat->twoSided);
     // For Masked materials, enable alpha test. The GBuffer shader samples the
     // albedo texture's alpha channel as the mask source when no separate opacity
     // texture is bound (opacitySrvIndex == 0).
@@ -953,6 +977,8 @@ void ParseMaterialComponent(World& world,
             mat->albedoPath = uzmatAlbedoPath;
         }
     }
+    mat->alphaTest = ReadBool(comp, "alphaTest", mat->alphaTest);
+    mat->alphaClipThreshold = ReadFloat(comp, "alphaClipThreshold", mat->alphaClipThreshold);
 
     // Auto-promote to Translucent when transmission is set (glass materials).
     if (mat->transmission > 0.0f && mat->blendMode == uz::EBlendMode::Opaque) {
@@ -975,7 +1001,7 @@ void ParseMaterialComponent(World& world,
     mat->emissiveColorG    = ReadFloat(comp, "emissiveColorG", 0.0f);
     mat->emissiveColorB    = ReadFloat(comp, "emissiveColorB", 0.0f);
     mat->emissiveIntensity = ReadFloat(comp, "emissiveIntensity", 0.0f);
-    mat->ormPath           = ReadString(comp, "orm");
+    if (comp.contains("orm")) mat->ormPath = ReadString(comp, "orm");
     if (!mat->ormPath.empty()) {
         mat->useORM = true;
     }
@@ -1201,6 +1227,7 @@ SceneLoadResult LoadSceneEx(World& world,
         UZ_LOG(Scene, Info, "LoadScene: '{}': cvar override {} = {}", sourceName, name, value);
     }
     world.Clear();
+    world.lightmapPath = ReadString(root, "lightmapPath");
 
     for (const auto& entityJson : *entitiesIt) {
         result.entityCount += ProcessEntityJson(world, entityJson, sourceName);
@@ -1240,7 +1267,8 @@ nlohmann::json WriteVec3(const Vec3& v) {
 
 /// Converts a quaternion to Euler angles (degrees) for serialization.
 /// Returns [pitch, yaw, roll] matching the load convention.
-nlohmann::json WriteEulerDeg(const Quat& q) {
+nlohmann::json WriteEulerDeg(const Quat& q, const SceneRotationSource* source) {
+    if (source && q == source->rotation) return WriteVec3(source->degrees);
     Vec3 euler = q.get_euler();
     return nlohmann::json::array({
         euler.x * kRadToDeg,
@@ -1252,6 +1280,7 @@ nlohmann::json WriteEulerDeg(const Quat& q) {
 /// Serializes a single entity and its components to JSON.
 nlohmann::json SerializeEntity(const World& world, entt::entity enttEntity) {
     const auto& registry = world.GetRegistry();
+    const auto* rotationSource = registry.try_get<SceneRotationSource>(enttEntity);
     nlohmann::json entityJson;
 
     // Name
@@ -1265,7 +1294,7 @@ nlohmann::json SerializeEntity(const World& world, entt::entity enttEntity) {
     if (const auto* sc = registry.try_get<SceneComponent>(enttEntity)) {
         nlohmann::json transform;
         transform["position"] = WriteVec3(sc->GetPosition());
-        transform["rotation"] = WriteEulerDeg(sc->GetRotation());
+        transform["rotation"] = WriteEulerDeg(sc->GetRotation(), rotationSource);
         transform["scale"]    = WriteVec3(sc->GetScale());
         components["transform"] = std::move(transform);
     }
@@ -1282,7 +1311,7 @@ nlohmann::json SerializeEntity(const World& world, entt::entity enttEntity) {
         // CameraComponent IS a SceneComponent, so write transform from it
         nlohmann::json transform;
         transform["position"] = WriteVec3(cam->GetPosition());
-        transform["rotation"] = WriteEulerDeg(cam->GetRotation());
+        transform["rotation"] = WriteEulerDeg(cam->GetRotation(), rotationSource);
         transform["scale"]    = WriteVec3(cam->GetScale());
         components["transform"] = std::move(transform);
     }
@@ -1292,6 +1321,12 @@ nlohmann::json SerializeEntity(const World& world, entt::entity enttEntity) {
         if (!mesh->meshPath.empty()) {
             nlohmann::json meshJson;
             meshJson["asset"] = mesh->meshPath;
+            if (mesh->lightmapped || mesh->lightmapScaleX != 1.0f || mesh->lightmapScaleY != 1.0f
+                || mesh->lightmapBiasX != 0.0f || mesh->lightmapBiasY != 0.0f) {
+                meshJson["lightmapped"] = mesh->lightmapped;
+                meshJson["lightmapScaleBias"] = {mesh->lightmapScaleX, mesh->lightmapScaleY,
+                                                mesh->lightmapBiasX, mesh->lightmapBiasY};
+            }
 
             // ── Serialize LOD mesh paths (LOD1..LOD7) ───────────────────
             static constexpr const char* kLodKeys[] = {
@@ -1334,38 +1369,53 @@ nlohmann::json SerializeEntity(const World& world, entt::entity enttEntity) {
             const auto& metallic  = mat->GetMetallicPath();
             const auto& ao        = mat->GetAoPath();
             const auto& emissive  = mat->GetEmissivePath();
-            const float emIntensity = mat->GetEmissiveIntensity();
-
-            bool hasMaterial = !albedo.empty() || !normal.empty()
-                            || !roughness.empty() || !metallic.empty()
-                            || !ao.empty() || !emissive.empty()
-                            || emIntensity > 0.0f;
-            if (hasMaterial) {
-                nlohmann::json material;
-                if (!albedo.empty())    material["albedo"]    = albedo;
-                if (!normal.empty())    material["normal"]    = normal;
-                if (!roughness.empty()) material["roughness"] = roughness;
-                if (!metallic.empty())  material["metallic"]  = metallic;
-                if (!ao.empty())        material["ao"]        = ao;
-                if (!emissive.empty())  material["emissive"]  = emissive;
-                if (emIntensity > 0.0f) {
-                    float r, g, b;
-                    mat->GetEmissiveColor(r, g, b);
-                    material["emissiveColorR"]    = r;
-                    material["emissiveColorG"]    = g;
-                    material["emissiveColorB"]    = b;
-                    material["emissiveIntensity"] = emIntensity;
-                }
-                components["material"] = std::move(material);
-            }
+            nlohmann::json material;
+            if (!albedo.empty())    material["albedo"]    = albedo;
+            if (!normal.empty())    material["normal"]    = normal;
+            if (!roughness.empty()) material["roughness"] = roughness;
+            if (!metallic.empty())  material["metallic"]  = metallic;
+            if (!ao.empty())        material["ao"]        = ao;
+            if (!emissive.empty())  material["emissive"]  = emissive;
+            if (!mat->GetOrmPath().empty()) material["orm"] = mat->GetOrmPath();
+            float r, g, b;
+            mat->GetBaseColorTint(r, g, b);
+            material["baseColorR"] = r;
+            material["baseColorG"] = g;
+            material["baseColorB"] = b;
+            material["roughnessMultiplier"] = mat->GetRoughnessMultiplier();
+            material["metallicMultiplier"] = mat->GetMetallicMultiplier();
+            material["normalIntensity"] = mat->GetNormalIntensity();
+            material["aoIntensity"] = mat->GetAoIntensity();
+            material["specular"] = mat->GetSpecular();
+            material["transmission"] = mat->GetScalarParam("Transmission", 0.0f);
+            material["ior"] = mat->GetScalarParam("IOR", 1.5f);
+            material["thicknessScale"] = mat->GetScalarParam("ThicknessScale", 0.5f);
+            material["blendMode"] = BlendModeToString(mat->GetBlendMode());
+            material["shadingModel"] = ShadingModelToString(mat->GetShadingModel());
+            material["twoSided"] = mat->IsTwoSided();
+            material["alphaTest"] = mat->IsAlphaTest();
+            material["alphaClipThreshold"] = mat->GetAlphaClipThreshold();
+            mat->GetEmissiveColor(r, g, b);
+            material["emissiveColorR"] = r;
+            material["emissiveColorG"] = g;
+            material["emissiveColorB"] = b;
+            material["emissiveIntensity"] = mat->GetEmissiveIntensity();
+            components["material"] = std::move(material);
+        }
+        if (!mesh->materialGraphPath.empty()) {
+            components["material"]["material_graph"] = mesh->materialGraphPath;
         }
 
-        // StaticMeshComponent also IS a SceneComponent, write its transform
-        nlohmann::json transform;
-        transform["position"] = WriteVec3(mesh->GetPosition());
-        transform["rotation"] = WriteEulerDeg(mesh->GetRotation());
-        transform["scale"]    = WriteVec3(mesh->GetScale());
-        components["transform"] = std::move(transform);
+        // Loaded meshes use the standalone SceneComponent in scene_sync.cpp.
+        // Only use the inherited transform for programmatically created meshes
+        // without that component.
+        if (!registry.all_of<SceneComponent>(enttEntity)) {
+            nlohmann::json transform;
+            transform["position"] = WriteVec3(mesh->GetPosition());
+            transform["rotation"] = WriteEulerDeg(mesh->GetRotation(), rotationSource);
+            transform["scale"]    = WriteVec3(mesh->GetScale());
+            components["transform"] = std::move(transform);
+        }
     }
 
     // Directional Light
@@ -1378,7 +1428,7 @@ nlohmann::json SerializeEntity(const World& world, entt::entity enttEntity) {
 
         nlohmann::json transform;
         transform["position"] = WriteVec3(light->GetPosition());
-        transform["rotation"] = WriteEulerDeg(light->GetRotation());
+        transform["rotation"] = WriteEulerDeg(light->GetRotation(), rotationSource);
         transform["scale"]    = WriteVec3(light->GetScale());
         components["transform"] = std::move(transform);
     }
@@ -1403,7 +1453,7 @@ nlohmann::json SerializeEntity(const World& world, entt::entity enttEntity) {
 
         nlohmann::json transform;
         transform["position"] = WriteVec3(light->GetPosition());
-        transform["rotation"] = WriteEulerDeg(light->GetRotation());
+        transform["rotation"] = WriteEulerDeg(light->GetRotation(), rotationSource);
         transform["scale"]    = WriteVec3(light->GetScale());
         components["transform"] = std::move(transform);
     }
@@ -1425,7 +1475,7 @@ nlohmann::json SerializeEntity(const World& world, entt::entity enttEntity) {
 
         nlohmann::json transform;
         transform["position"] = WriteVec3(light->GetPosition());
-        transform["rotation"] = WriteEulerDeg(light->GetRotation());
+        transform["rotation"] = WriteEulerDeg(light->GetRotation(), rotationSource);
         transform["scale"]    = WriteVec3(light->GetScale());
         components["transform"] = std::move(transform);
     }
@@ -1450,7 +1500,7 @@ nlohmann::json SerializeEntity(const World& world, entt::entity enttEntity) {
 
         nlohmann::json transform;
         transform["position"] = WriteVec3(light->GetPosition());
-        transform["rotation"] = WriteEulerDeg(light->GetRotation());
+        transform["rotation"] = WriteEulerDeg(light->GetRotation(), rotationSource);
         transform["scale"]    = WriteVec3(light->GetScale());
         components["transform"] = std::move(transform);
     }
@@ -1497,13 +1547,16 @@ std::vector<uint8_t> SaveScene(const World& world) {
     nlohmann::json entities = nlohmann::json::array();
 
     const auto& entityStorage = *registry.storage<entt::entity>();
-    for (auto it = entityStorage.begin(); it != entityStorage.end(); ++it) {
+    // EnTT's forward storage iteration is newest-first. Serialize in insertion
+    // order so loading the saved array does not reverse it on every save.
+    for (auto it = entityStorage.rbegin(); it != entityStorage.rend(); ++it) {
         const auto enttEntity = *it;
         if (!registry.valid(enttEntity)) continue;
         entities.push_back(SerializeEntity(world, enttEntity));
     }
 
     root["entities"] = std::move(entities);
+    if (!world.lightmapPath.empty()) root["lightmapPath"] = world.lightmapPath;
 
     // Preserve any active scene CVar overrides so a load/save round-trip
     // does not drop the "cvars" section authored in the source .uzscene.

@@ -55,4 +55,13 @@ static const float kMinGGXAlpha = 0.0064f;
 /// PerFrameCB fields use this value when a texture slot is empty.
 static const uint kSentinelSrvIndex = 0xFFFFFFFFu;
 
+/// TMax (cm) of a directional-light (sun) shadow ray traced from a GI hit point against the TLAS.
+/// A directional light needs a visibility query along the whole scene, not the GI trace segment:
+/// capped at the GI trace distance, a building or cliff beyond it never shadowed the GI under it
+/// (GI-04). 1e7 cm (100 km) is the bound the path tracer's own sun rays use
+/// (pathtracer_raygen.hlsl, pathtracer_closesthit.hlsl); an ACCEPT_FIRST_HIT_AND_END_SEARCH shadow
+/// ray costs about the same at any length. The SDF marches bound theirs by the field's coverage
+/// instead (sdf_reflections.hlsli SdfSunShadowDistance, radiance_cache_trace_cs.hlsl).
+static const float kDirectionalShadowRayTMax = 1e7f;
+
 #endif // UZ_COMMON_CONSTANTS_HLSLI

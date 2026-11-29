@@ -257,7 +257,7 @@ void SceneRenderer::RegisterSSGIPasses(rg::RgBuilder& rgBuilder, FrameContext& c
             // Phase D stage 3: the surface radiance cache at the world gather's hits (the plain
             // gather and the ReSTIR GI passes alike), bound only when its resolve ran this frame and
             // an SDF consumer switch is on; the barriers order the resolve's and the feed's writes.
-            ssgiParams.surfaceCacheParamsSrv = SurfaceRadianceCache::SdfConsumersBound()
+            ssgiParams.surfaceCacheParamsSrv = SurfaceRadianceCache::SdfConsumersUseRecord()
                 ? m_surfaceCache.GetParamsSrv(ctx.frameIndex) : UINT32_MAX;
             if (ssgiParams.surfaceCacheParamsSrv != UINT32_MAX) m_surfaceCache.PrepareConsumer(cmd);
 
@@ -423,9 +423,9 @@ void SceneRenderer::RegisterSDFGIPasses(rg::RgBuilder& rgBuilder, FrameContext& 
             UZ_PROFILE_SCOPE("RadianceCache::Trace");
             // Phase D stage 3: the record the resolve published this frame (sentinel: no cache, or
             // the stage-3 switches off), with the barriers that order its writes before these reads.
-            const uint32_t probeCacheSrv = (surfaceCacheFrame && SurfaceRadianceCache::SdfConsumersBound())
+            const uint32_t probeCacheSrv = (surfaceCacheFrame && SurfaceRadianceCache::SdfConsumersUseRecord())
                 ? m_surfaceCache.GetParamsSrv(ctx.frameIndex) : UINT32_MAX;
-            const uint32_t ddgiCacheSrv = (surfaceCacheFrame && SurfaceRadianceCache::DdgiEnabled())
+            const uint32_t ddgiCacheSrv = (surfaceCacheFrame && SurfaceRadianceCache::DdgiConsumerBound())
                 ? m_surfaceCache.GetParamsSrv(ctx.frameIndex) : UINT32_MAX;
             if (probeCacheSrv != UINT32_MAX || ddgiCacheSrv != UINT32_MAX) m_surfaceCache.PrepareConsumer(cmd);
 
@@ -1197,8 +1197,49 @@ void SceneRenderer::RegisterRoughSpecularReconstruction(rg::RgBuilder& rgBuilder
         m_ssrResolvedOutputUav, m_gbuffer.normalSRV, m_rgStates.get());
 }
 
+// GI-01 (`r.GI.LocalLights` with the cache off): the GI lighting record - the cache's binding record
+// with the table unbound and the frame's light list, both K values and the emissive flag set - is
+// published at the point of the frame the resolve pass would run at, so every GI consumer that binds
+// `GetParamsSrv` (the SH writer, the DDGI trace, the SSGI gather / ReSTIR GI, the RT reflections and,
+// through the LightingCB pad, the deferred lighting's SDF reflections) shades the frame's local lights
+// exactly as it does on a cache miss. Nothing is dispatched: the record and the light records are
+// upload-heap buffers written here and read as SRVs.
+void SceneRenderer::RegisterGILightingRecordPass(rg::RgBuilder& rgBuilder, FrameContext& ctx) {
+    if (!SurfaceRadianceCache::LocalLightsEnabled() || !m_device || !m_device->IsBindless()) return;
+    if (m_surfaceCacheResolveFrame == ctx.frameIndex) return;   // once per frame, as the resolve
+    m_surfaceCacheResolveFrame = ctx.frameIndex;
+    rgBuilder.AddPass("GI_LightingRecord", [&](rg::RgPassBuilder& pb) {
+        pb.SetExecutionCallback([this, &ctx](IRHICommandList*, const rg::RgPassResources&) {
+            UZ_PROFILE_SCOPE("GI::LightingRecord");
+            // The PerFrameCB is populated by execution time, not at registration (the resolve pass's rule).
+            const auto* perFrame = static_cast<const PerFrameCB*>(ctx.perFrameAlloc.cpuPtr);
+            if (perFrame == nullptr) return;
+            SurfaceRadianceCache::FrameInputs in{};
+            in.device         = m_device;
+            in.frameIndex     = ctx.frameIndex;
+            in.lighting       = static_cast<const LightingCB*>(ctx.lightingAlloc.cpuPtr);
+            in.rectLights     = ctx.lightData.rectLights;
+            in.rectLightCount = ctx.lightData.rectLightCount;
+            in.cameraPos      = perFrame->cameraPos.xyz();
+            // The volume GI hits lie in: the radiance-cache probe grid's half-diagonal (0 before the grid exists).
+            in.giRadius       = m_radianceCache.IsInitialized() ? m_radianceCache.GetGridExtent() * 1.7320508f : 0.0f;
+            const bool published = m_surfaceCache.PublishLightingRecord(in);
+            // The deferred lighting's SDF reflections read the record through the LightingCB (its former
+            // pad), as they read the cache's; the sentinel leaves their hit shading as it was.
+            if (auto* lightingCB = static_cast<LightingCB*>(ctx.lightingAlloc.cpuPtr)) {
+                lightingCB->surfaceCacheParamsSrv = published ? m_surfaceCache.GetParamsSrv(ctx.frameIndex) : UINT32_MAX;
+            }
+        });
+    });
+}
+
 void SceneRenderer::RegisterSurfaceCacheResolvePass(rg::RgBuilder& rgBuilder, FrameContext& ctx) {
-    if (!SurfaceRadianceCache::Enabled() || !m_device || !m_device->IsBindless() || !RTReflectionRaysAvailable()) return;
+    if (!m_device || !m_device->IsBindless()) return;
+    if (!SurfaceRadianceCache::Enabled()) {
+        RegisterGILightingRecordPass(rgBuilder, ctx);   // GI-01: the light list without the cache (r.GI.LocalLights)
+        return;
+    }
+    if (!RTReflectionRaysAvailable()) return;
     // Once per frame: RegisterSDFGIPasses registers it between the GDF composite and the probe
     // writers (stage 3: the SH writer and the DDGI trace read the record the resolve publishes);
     // RegisterLightingPasses' call after the SDF GI chain covers the frames without that chain.
@@ -1233,13 +1274,15 @@ void SceneRenderer::RegisterSurfaceCacheResolvePass(rg::RgBuilder& rgBuilder, Fr
             in.rectLightCount = ctx.lightData.rectLightCount;
             // Stage 3: the camera of the level rule (D3) for the consumers that bind no PerFrameCB.
             in.cameraPos      = perFrame->cameraPos.xyz();
+            // GI-01: the volume GI hits lie in, the region the light records are ranked against (r.GI.LocalLights).
+            in.giRadius       = m_radianceCache.IsInitialized() ? m_radianceCache.GetGridExtent() * 1.7320508f : 0.0f;
             const bool resolved = m_surfaceCache.Resolve(cmd, in);
             // Stage 3: the deferred lighting's SDF reflections read the cache through the LightingCB
             // (its former pad). The allocation is persistently mapped and read by the GPU at the
             // lighting draw, after this list is submitted; the sentinel leaves the hit shading as it
             // was.
             if (auto* lightingCB = static_cast<LightingCB*>(ctx.lightingAlloc.cpuPtr)) {
-                lightingCB->surfaceCacheParamsSrv = (resolved && SurfaceRadianceCache::SdfConsumersBound())
+                lightingCB->surfaceCacheParamsSrv = (resolved && SurfaceRadianceCache::SdfConsumersUseRecord())
                     ? m_surfaceCache.GetParamsSrv(ctx.frameIndex) : UINT32_MAX;
             }
         });

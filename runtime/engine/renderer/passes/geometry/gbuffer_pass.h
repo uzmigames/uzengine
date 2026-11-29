@@ -123,7 +123,40 @@ struct GBufferPassDesc {
     /// `Equal` / no-write GBuffer pipeline; masked and material-graph draws keep their own
     /// pipelines (`Greater`, depth writes), which the prepass skipped.
     bool              keepDepth = false;
+
+    // ── Baked lightmap (r.Lightmap >= 1 only; phase2_baked-lightmap-gi Phase C) ────────────
+    /// RT4, the baked-irradiance target (write, RenderTarget state, RGBA16Float). Invalid at the
+    /// default r.Lightmap = 0: the pass is then exactly the four-target pass above. When valid (and
+    /// `lightmapPipeline` is valid), the pass clears it every frame and, after the opaque pass, draws
+    /// the commands with `lightmapSrvIndex != 0` once more with the UZ_LIGHTMAP pipeline against the
+    /// finished depth (`Equal`), so RT4 holds baked irradiance exactly where a lightmapped surface is
+    /// the visible one and alpha 0 everywhere else. SM6.6 bindless, non-instanced draws only.
+    rg::RgResourceId  lightmapTarget;
+    /// PipelineLibrary::GetGBufferLightmap() (mesh_vs + gbuffer_ps with UZ_LIGHTMAP=1, 5 RT).
+    RHIPipelineHandle lightmapPipeline;
+    bool              lightmapOnly = false;
 };
+
+/// Root block of the UZ_LIGHTMAP GBuffer permutation - `PushConstants` in mesh_vs.hlsl /
+/// mesh_vs.hlsl with UZ_LIGHTMAP=1: the stock four mesh DWORDs followed by the UV1 SRV.
+/// UV1 uses the fifth DWORD; atlas and scale/bias use the optional PerObjectCB tail.
+/// Compile-time assertions pin the root DWORD counts; the layout gate checks the constant buffers.
+struct GBufferMeshRootConstants {
+    uint32_t vertexBufferIndex;
+    uint32_t usePackedNormals;
+    uint32_t colorBufferIndex;
+    uint32_t previousVertexBufferIndex;
+};
+static_assert(sizeof(GBufferMeshRootConstants) == 16, "mesh root block is 4 DWORDs");
+
+struct GBufferLightmapRootConstants {
+    uint32_t vertexBufferIndex;
+    uint32_t usePackedNormals;
+    uint32_t colorBufferIndex;
+    uint32_t previousVertexBufferIndex;
+    uint32_t lightmapUVBufferIndex;   ///< GPUMesh::lightmapUVSrvIndex (StructuredBuffer<float2> UV1).
+};
+static_assert(sizeof(GBufferLightmapRootConstants) == 20, "lightmap root block is 5 DWORDs");
 
 /// Registers a deferred G-Buffer pass in the render graph.
 ///

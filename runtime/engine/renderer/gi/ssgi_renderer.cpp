@@ -36,13 +36,21 @@ static auto* cv_SSGIMaxSteps     = UZ_CVAR_INT("r.SSGI.MaxMarchSteps", 32, "Max 
 static auto* cv_SSGIStepSize     = UZ_CVAR_FLOAT("r.SSGI.StepSize", 0.02f, "UV-space step size per march step", 0.005f, 0.1f);
 // Thickness default 0.5 cm is way too small for indoor scenes at cm scale.
 // Sponza columns are ~60cm wide; the screen-space march needs a much higher
-// tolerance to register hits. Bumped to a more defensible default; the
-// `expectedLinearDepth` formula in ssgi_trace_cs.hlsl also has a fundamental
-// scale bug (hardcoded 5km depth assumption) that needs separate work — until
-// then, SSGI is largely broken on cm-scale interior scenes regardless of this
-// value. Brixelizer GI is the preferred indoor GI.
+// tolerance to register hits. Bumped to a more defensible default. The legacy
+// march in ssgi_trace_cs.hlsl now compares the ray's perspective-correct depth
+// against the depth buffer (GI-19); this is how far behind the surface (cm) the
+// ray may pass and still count as a hit. Brixelizer GI is the preferred indoor GI.
 static auto* cv_SSGIThickness    = UZ_CVAR_FLOAT("r.SSGI.Thickness", 50.0f, "Depth comparison thickness (cm)", 0.01f, 1000.0f);
 static auto* cv_SSGITemporalAlpha = UZ_CVAR_FLOAT("r.SSGI.TemporalAlpha", 0.05f, "Temporal accumulation alpha (0=full history, 1=no history)", 0.01f, 0.5f);
+// GI-05 (gi-temporal-sampling-correctness): the gather's temporal pass reprojected its history through
+// the previous view-projection alone - where this WORLD point was - so a moved object inherited the
+// history of whatever stood there, and nothing bounded a stale history when only the lighting changed.
+// Both OFF by default: the accumulation then runs the unchanged code (the velocity SRV and the gamma
+// DWORD were already uploaded; the shader read neither).
+static auto* cv_SSGITemporalVelocity = UZ_CVAR_BOOL("r.SSGI.TemporalVelocity", false,
+    "Reproject the diffuse-gather history through the GBuffer velocity (camera + object motion) instead of the previous view-projection alone; a surface that moved takes the 2% receiver-plane tolerance and a 4-frame history cap");
+static auto* cv_SSGITemporalClampGamma = UZ_CVAR_FLOAT("r.SSGI.TemporalClampGamma", 0.0f,
+    "Clamp the reprojected diffuse-gather history to the current frame's 3x3 receiver-plane neighbourhood mean +- gamma sigma per channel (0 = off; 3 = NRD's at-rest value, tightened to 0.5 on a moved surface)", 0.0f, 8.0f);
 static auto* cv_StableTemporal = UZ_CVAR_BOOL("r.GI.FinalGather.StableTemporal", true,
     "Variance/confidence-guided diffuse gather accumulation beyond 64 frames");
 // Hit-vertex sun specular (docs/analysis/lumen-radiance-cache-stability/06): the gather shades its
@@ -97,6 +105,19 @@ static auto* cv_GIReSTIRSpatialRadius = UZ_CVAR_FLOAT("r.GI.ReSTIR.SpatialRadius
     "Spatial reuse disk radius in half-resolution pixels", 1.0f, 32.0f);
 
 namespace uz {
+
+// GI-05: what the temporal passes receive for r.SSGI.TemporalVelocity. The reprojection needs the
+// GBuffer velocity, so a frame without one runs the static reprojection whatever the CVar says; the
+// temporal accumulation gets the root bit (UZ_SSGI_TEMPORAL_VELOCITY), the ReSTIR passes the SRV itself
+// (UINT32_MAX = static). Both are the pre-GI-05 values while the CVar is off.
+static constexpr uint32_t kSsgiTemporalVelocityFlag = 1u;   // UZ_SSGI_TEMPORAL_VELOCITY (ssgi_temporal_accum_cs.hlsl)
+static uint32_t TemporalVelocitySrv(const SSGIRenderParams& params) {
+    return cv_SSGITemporalVelocity->value >= 0.5f && params.velocitySrvIndex != UINT32_MAX
+        ? params.velocitySrvIndex : UINT32_MAX;
+}
+static uint32_t TemporalFlags(const SSGIRenderParams& params) {
+    return TemporalVelocitySrv(params) != UINT32_MAX ? kSsgiTemporalVelocityFlag : 0u;
+}
 
 bool SSGIRenderer::HitSpecularEnabled() {
     return cv_HitSpecular->value >= 0.5f;
@@ -1041,7 +1062,9 @@ void SSGIRenderer::DispatchRestir(IRHICommandList* cmdList, const SSGIRenderPara
     const float spatialRadius = cv_GIReSTIRSpatialRadius->value;
     std::memcpy(&rc.spatialRadiusBits, &spatialRadius, 4);
     rc.surfaceCacheParamsSrv = params.surfaceCacheParamsSrv;   // Phase D stage 3 (UINT32_MAX = no cache)
-    rc.reserved1 = 0u;
+    // GI-05: the temporal pass reprojects through the GBuffer velocity when r.SSGI.TemporalVelocity is on
+    // (UINT32_MAX = the previous view-projection alone, as before).
+    rc.velocitySrv = TemporalVelocitySrv(params);
 
     const uint32_t groupsX = (m_halfWidth  + kThreadGroupSize - 1) / kThreadGroupSize;
     const uint32_t groupsY = (m_halfHeight + kThreadGroupSize - 1) / kThreadGroupSize;
@@ -1252,7 +1275,7 @@ void SSGIRenderer::DispatchTemporalAccum(IRHICommandList* cmdList, const SSGIRen
 
     cmdList->SetPipeline(pso);
 
-    // Fifteen DWORDs plus the previous jittered view-projection at b2.
+    // Sixteen DWORDs plus the previous jittered view-projection at b2.
     struct TemporalAccumRC {
         uint32_t currentSrvIndex;
         uint32_t currentAOSrvIndex;
@@ -1269,8 +1292,9 @@ void SSGIRenderer::DispatchTemporalAccum(IRHICommandList* cmdList, const SSGIRen
         uint32_t historyGeometrySrv;
         uint32_t geometryUav;
         uint32_t historyValid;
+        uint32_t temporalFlags;     // UZ_SSGI_TEMPORAL_* (GI-05)
     };
-    static_assert(sizeof(TemporalAccumRC) == 60, "Must fit 16 root DWORDs");
+    static_assert(sizeof(TemporalAccumRC) == 64, "Must fit 16 root DWORDs");
 
     HistoryCB history{};
     FillHistoryCB(history, m_previousViewProj, m_previousRegions, params.changedRegions);
@@ -1294,12 +1318,13 @@ void SSGIRenderer::DispatchTemporalAccum(IRHICommandList* cmdList, const SSGIRen
     rc.outputUavIndex    = m_ssgiHistoryUav[writeIdx];
     rc.aoOutputUavIndex  = m_ssgiHistoryAOUav[writeIdx];
     rc.packedDimensions  = (m_halfWidth & 0xFFFF) | ((m_halfHeight & 0xFFFF) << 16);
+    rc.temporalFlags     = TemporalFlags(params);
     float temporalAlpha = cv_SSGITemporalAlpha->value;
-    float varClipGamma = 1.0f; // Reserved ABI slot; geometric history rejection replaces color clipping.
+    float varClipGamma = cv_SSGITemporalClampGamma->value; // r.SSGI.TemporalClampGamma, 0 = off (GI-05)
     std::memcpy(&rc.temporalAlphaBits, &temporalAlpha, 4);
     std::memcpy(&rc.varianceClipGammaBits, &varClipGamma, 4);
 
-    cmdList->SetRootConstants(0, reinterpret_cast<const uint32_t*>(&rc), 15);
+    cmdList->SetRootConstants(0, reinterpret_cast<const uint32_t*>(&rc), 16);
 
     cmdList->SetRootCBV(kSlotPerFrame, params.perFrameBuffer,
                         params.perFrameOffset, params.perFrameCpuPtr,
@@ -1361,7 +1386,7 @@ void SSGIRenderer::DispatchTemporalAccum(IRHICommandList* cmdList, const SSGIRen
 
     cmdList->SetPipeline(pso);
 
-    // Fifteen DWORDs plus the previous jittered view-projection at b2.
+    // Sixteen DWORDs plus the previous jittered view-projection at b2.
     struct TemporalAccumRC {
         uint32_t currentSrvIndex;
         uint32_t currentAOSrvIndex;
@@ -1378,8 +1403,9 @@ void SSGIRenderer::DispatchTemporalAccum(IRHICommandList* cmdList, const SSGIRen
         uint32_t historyGeometrySrv;
         uint32_t geometryUav;
         uint32_t historyValid;
+        uint32_t temporalFlags;     // UZ_SSGI_TEMPORAL_* (GI-05)
     };
-    static_assert(sizeof(TemporalAccumRC) == 60, "Must fit 16 root DWORDs");
+    static_assert(sizeof(TemporalAccumRC) == 64, "Must fit 16 root DWORDs");
 
     HistoryCB history{};
     FillHistoryCB(history, m_previousViewProj, m_previousRegions, params.changedRegions);
@@ -1404,12 +1430,13 @@ void SSGIRenderer::DispatchTemporalAccum(IRHICommandList* cmdList, const SSGIRen
     rc.outputUavIndex    = m_stableTemporal ? m_stableHistoryUav[writeIdx] : m_ssgiHistoryUav[writeIdx];
     rc.aoOutputUavIndex  = m_ssgiHistoryAOUav[writeIdx];
     rc.packedDimensions  = (m_halfWidth & 0xFFFF) | ((m_halfHeight & 0xFFFF) << 16);
+    rc.temporalFlags     = TemporalFlags(params);
     float temporalAlpha = cv_SSGITemporalAlpha->value;
-    float varClipGamma = 1.0f; // Reserved ABI slot; geometric history rejection replaces color clipping.
+    float varClipGamma = cv_SSGITemporalClampGamma->value; // r.SSGI.TemporalClampGamma, 0 = off (GI-05)
     std::memcpy(&rc.temporalAlphaBits, &temporalAlpha, 4);
     std::memcpy(&rc.varianceClipGammaBits, &varClipGamma, 4);
 
-    cmdList->SetRootConstants(0, reinterpret_cast<const uint32_t*>(&rc), 15);
+    cmdList->SetRootConstants(0, reinterpret_cast<const uint32_t*>(&rc), 16);
 
     cmdList->SetRootCBV(kSlotPerFrame, params.perFrameBuffer,
                         params.perFrameOffset, params.perFrameCpuPtr,

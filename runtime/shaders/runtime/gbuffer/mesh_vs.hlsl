@@ -9,6 +9,9 @@ struct VSOutput {
     float3 positionWS : TEXCOORD1;
     noperspective float2 screenUV : TEXCOORD2;
     float4 color : COLOR0;
+#ifdef UZ_LIGHTMAP
+    float2 lightmapUV : TEXCOORD3;   // atlas UV = uv1 * scale + bias (r.Lightmap permutation only)
+#endif
 };
 
 #ifdef UZ_BINDLESS
@@ -21,7 +24,13 @@ int4 UnpackSignedBytes(uint packed) {
 }
 // Draw callers initialize all four mesh values; unused root constants are
 // not initialized by D3D12. The shared root block remains 24 DWORDs.
-struct PushConstants { uint vertexBufferIndex; uint usePackedNormals; uint colorBufferIndex; uint previousVertexBufferIndex; };
+struct PushConstants {
+    uint vertexBufferIndex; uint usePackedNormals; uint colorBufferIndex; uint previousVertexBufferIndex;
+#ifdef UZ_LIGHTMAP
+    // UV1 uses the fifth shared root DWORD. Atlas SRV and instance rect use PerObjectCB's tail.
+    uint   lightmapUVBufferIndex;
+#endif
+};
 ConstantBuffer<PushConstants> push : register(b0);
 #else
 struct VSInput {
@@ -41,6 +50,12 @@ cbuffer PerObjectCB : register(b2) {
     float3 _pad;
     row_major float4x4 model;
     row_major float4x4 normalMatrix;
+#ifdef UZ_LIGHTMAP
+    // Match the unused material region at bytes 160..255 before the appended tail.
+    float4 _lightmapMaterialPad[6];
+    float4 lightmapScaleBias;
+    uint lightmapAtlasIndex;
+#endif
 };
 
 #ifdef UZ_BINDLESS
@@ -100,5 +115,16 @@ VSOutput main(VSInput v) {
     output.normalWS   = normalize(mul(float4(vNormal, 0.0), instNormal).xyz);
     output.tangentWS  = float4(normalize(mul(float4(vTangent.xyz, 0.0), instNormal).xyz), vTangent.w);
     output.texcoord   = vTexcoord;
+#ifdef UZ_LIGHTMAP
+    // UV1 side stream -> atlas rect. The scale/bias is affine, so applying it per vertex and
+    // interpolating is the same as interpolating UV1 and applying it per pixel.
+    output.lightmapUV = float2(0.0, 0.0);
+#ifdef UZ_BINDLESS
+    if (push.lightmapUVBufferIndex != 0) {
+        StructuredBuffer<float2> lightmapUVs = ResourceDescriptorHeap[push.lightmapUVBufferIndex];
+        output.lightmapUV = lightmapUVs[vertexID] * lightmapScaleBias.xy + lightmapScaleBias.zw;
+    }
+#endif
+#endif
     return output;
 }

@@ -169,6 +169,16 @@ struct PipelinePathTracerPass::Impl {
     uint32_t restirFrame = 0;
     RHIBufferHandle giInitial;
     std::array<RHIBufferHandle, 2> giReservoirs{};
+    // GI-09: resources every frame references (reservoirs, accumulation, the readback histogram) retire
+    // here when they are replaced and are destroyed kPathTracerFrameSlots frames later, once the frame
+    // fence covers their last use; the per-slot upload tables need no queue (see UploadSceneTables).
+    FrameRetireQueue<RHIBufferHandle> retiredBuffers;
+    FrameRetireQueue<RHITextureHandle> retiredTextures;
+    // GI-06: the GI reservoirs' own history state (RestirHistoryValid with the GI enable flags): whether
+    // GI-ReSTIR ran last frame and the frames since its history was last dropped (its reuse passes'
+    // random seed), so the GI history survives camera motion as the DI history does.
+    bool giRestirPreviousEnabled = false;
+    uint32_t giRestirFrame = 0;
     RHIBufferHandle readback;
     bool readbackPending = false;
     uint32_t readbackFrame = 0;
@@ -185,6 +195,8 @@ struct PipelinePathTracerPass::Impl {
     ~Impl() {
         if (!device) return;
         device->WaitIdle();
+        retiredBuffers.Drain([this](RHIBufferHandle buffer) { device->DestroyBuffer(buffer); });
+        retiredTextures.Drain([this](RHITextureHandle texture) { device->DestroyTexture(texture); });
         for (auto buffer : materials)
             if (buffer.IsValid()) device->DestroyBuffer(buffer);
         for (auto buffer : lights)
@@ -492,29 +504,15 @@ bool PipelinePathTracerPass::Init(IRHIDevice* device) {
 #endif
 }
 
-bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hdr,
-        CBAllocation perFrame, RTManager& rt, IRHICommandList* buildCmd,
-        std::span<const DrawCommand> draws, std::span<const GPUMesh> meshes,
-        uint32_t envSrv, uint32_t frameIndex, uint32_t width, uint32_t height, World* world,
-        const Mat4& unjitteredViewProj, uint32_t sceneDirtyFlags,
-        const NrdInputs& denoiserGuides, IVFS* vfs) {
+// Shared with LightmapBaker (phase2_baked-lightmap-gi Phase D): the per-frame pass-private
+// material table (one entry per TLAS instance, TLASManager::Rebuild order), the directional
+// lights and the optional light BVH. The camera path tracer and the lightmap bake read the
+// same tables, so hit shading and light sampling cannot diverge between them.
+bool PipelinePathTracerPass::UploadSceneTables(RTManager& rt, IRHICommandList* buildCmd,
+        std::span<const DrawCommand> draws, std::span<const GPUMesh> meshes, World* world,
+        uint32_t frameIndex, uint32_t width, uint32_t height, PathSceneTables& out) {
     auto& p = *m_impl;
     if (!p.ready || !rt.IsEnabled()) return false;
-    if (p.readbackPending) {
-        p.device->WaitIdle();
-        auto* data = static_cast<const RestirReservoir*>(p.device->MapBuffer(p.readback));
-        if (data) {
-            for (uint32_t i = 0; i < 20; ++i)
-                UZ_LOG(Renderer, Info, "ReSTIR readback frame={} probe={} light={} M={} W={} sum={}",
-                    p.readbackFrame, i, data[i].sample.lightIndex, data[i].M, data[i].W, data[i].weightSum);
-            p.device->UnmapBuffer(p.readback);
-        }
-        p.readbackPending = false;
-        if (p.histogramPending) {
-            p.LogLightBVHHistogram();
-            p.histogramPending = false;
-        }
-    }
     std::vector<PipelinePathMaterial> entries;
     // Match TLASManager::Rebuild's order and inclusion rules, using its
     // cached BLAS manager rather than constructing another TLAS.
@@ -589,21 +587,22 @@ bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hd
                entries.size(), instanceCount);
         return false;
     }
-    const uint32_t slot = frameIndex % 3;
+    const uint32_t slot = frameIndex % kPathTracerFrameSlots;
     const uint32_t needed = std::max(instanceCount, 1u);
     if (p.capacity[slot] < needed) {
-        if (p.materials[slot].IsValid()) {
-            p.device->WaitIdle();
-            p.device->DestroyBuffer(p.materials[slot]);
-        }
+        // GI-09: the slot's old table was last read by frame `frameIndex - kPathTracerFrameSlots`, which
+        // the app's frame fence has completed before this frame is recorded, so it is destroyed
+        // outright - the WaitIdle that used to sit here drained the whole GPU on every new mesh.
+        if (p.materials[slot].IsValid()) p.device->DestroyBuffer(p.materials[slot]);
+        const uint32_t grown = GrownCapacity(p.capacity[slot], needed);
         RHIBufferDesc desc{};
-        desc.sizeBytes = uint64_t(needed) * sizeof(PipelinePathMaterial);
+        desc.sizeBytes = uint64_t(grown) * sizeof(PipelinePathMaterial);
         desc.stride = sizeof(PipelinePathMaterial);
         desc.memory = RHIMemoryType::Upload;
         desc.usage = RHIBufferUsage::StructuredBuffer;
         desc.debugName = "PipelinePathTracer_Materials";
         p.materials[slot] = p.device->CreateBuffer(desc);
-        p.capacity[slot] = p.materials[slot].IsValid() ? needed : 0;
+        p.capacity[slot] = p.materials[slot].IsValid() ? grown : 0;
     }
     if (!p.materials[slot].IsValid()) return false;
     auto* mapped = p.device->MapBuffer(p.materials[slot]);
@@ -645,16 +644,15 @@ bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hd
             auto upload = [&](RHIBufferHandle& buffer, uint32_t& capacity, const void* data,
                               uint32_t count, uint32_t stride, const char* name) {
                 if (capacity < count) {
-                    if (buffer.IsValid()) {
-                        p.device->WaitIdle();
-                        p.device->DestroyBuffer(buffer);
-                    }
+                    // GI-09: per-slot buffer, last read kPathTracerFrameSlots frames ago (fence-covered).
+                    if (buffer.IsValid()) p.device->DestroyBuffer(buffer);
+                    const uint32_t grown = GrownCapacity(capacity, count);
                     RHIBufferDesc desc{};
-                    desc.sizeBytes = uint64_t(count)*stride; desc.stride = stride;
+                    desc.sizeBytes = uint64_t(grown)*stride; desc.stride = stride;
                     desc.memory = RHIMemoryType::Upload;
                     desc.usage = RHIBufferUsage::StructuredBuffer; desc.debugName = name;
                     buffer = p.device->CreateBuffer(desc);
-                    capacity = buffer.IsValid() ? count : 0;
+                    capacity = buffer.IsValid() ? grown : 0;
                 }
                 if (!buffer.IsValid()) return false;
                 void* destination = p.device->MapBuffer(buffer);
@@ -672,9 +670,10 @@ bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hd
                 // Pass-private diagnostic buffers; sized by emitter count and pixel count.
                 const uint32_t emitterCount = uint32_t(p.lightBVH.lights.size());
                 if (p.bvhHistogramLights != emitterCount || p.bvhHistogramPixels != width * height) {
-                    p.device->WaitIdle();
+                    // GI-09: every frame's shade writes the histogram, so the old buffers retire and are
+                    // destroyed once the frame fence covers their last use (no WaitIdle).
                     for (auto* buffer : {&p.bvhHistogram, &p.bvhHistogramReadback, &p.surfaceReadback}) {
-                        if (buffer->IsValid()) p.device->DestroyBuffer(*buffer);
+                        p.retiredBuffers.Retire(*buffer, frameIndex);
                         *buffer = {};
                     }
                     RHIBufferDesc desc{};
@@ -719,18 +718,17 @@ bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hd
     if (!directionalLights.empty()) directionalLights[0].padding = bvhConfigSrv;
     const uint32_t lightNeeded = std::max(lightCount, 1u);
     if (p.lightCapacity[slot] < lightNeeded) {
-        if (p.lights[slot].IsValid()) {
-            p.device->WaitIdle();
-            p.device->DestroyBuffer(p.lights[slot]);
-        }
+        // GI-09: per-slot buffer, last read kPathTracerFrameSlots frames ago (fence-covered).
+        if (p.lights[slot].IsValid()) p.device->DestroyBuffer(p.lights[slot]);
+        const uint32_t grown = GrownCapacity(p.lightCapacity[slot], lightNeeded);
         RHIBufferDesc desc{};
-        desc.sizeBytes = uint64_t(lightNeeded) * sizeof(PipelinePathDirectionalLight);
+        desc.sizeBytes = uint64_t(grown) * sizeof(PipelinePathDirectionalLight);
         desc.stride = sizeof(PipelinePathDirectionalLight);
         desc.memory = RHIMemoryType::Upload;
         desc.usage = RHIBufferUsage::StructuredBuffer;
         desc.debugName = "PipelinePathTracer_DirectionalLights";
         p.lights[slot] = p.device->CreateBuffer(desc);
-        p.lightCapacity[slot] = p.lights[slot].IsValid() ? lightNeeded : 0;
+        p.lightCapacity[slot] = p.lights[slot].IsValid() ? grown : 0;
     }
     if (!p.lights[slot].IsValid()) return false;
     mapped = p.device->MapBuffer(p.lights[slot]);
@@ -744,6 +742,60 @@ bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hd
     }
     p.device->UnmapBuffer(p.lights[slot]);
     const uint32_t lightSrv = p.device->GetBufferSRVIndex(p.lights[slot]);
+    out.instanceCount = instanceCount;
+    out.materialSrv = p.device->GetBufferSRVIndex(p.materials[slot]);
+    out.lightSrv = lightSrv;
+    out.lightCount = lightCount;
+    out.bvhConfigSrv = bvhConfigSrv;
+    out.histogramUav = histogramUav;
+    out.lightBVHEnabled = lightBVHEnabled;
+    out.bvhUniform = bvhUniform;
+    out.entries = std::move(entries);
+    out.directionalLights = std::move(directionalLights);
+    return true;
+}
+
+bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hdr,
+        CBAllocation perFrame, RTManager& rt, IRHICommandList* buildCmd,
+        std::span<const DrawCommand> draws, std::span<const GPUMesh> meshes,
+        uint32_t envSrv, uint32_t frameIndex, uint32_t width, uint32_t height, World* world,
+        const Mat4& unjitteredViewProj, uint32_t sceneDirtyFlags,
+        const NrdInputs& denoiserGuides, IVFS* vfs) {
+    auto& p = *m_impl;
+    if (!p.ready || !rt.IsEnabled()) return false;
+    // GI-09: destroy what retired kPathTracerFrameSlots frames ago (the frame fence covers it) before
+    // this frame grows or replaces anything.
+    p.retiredBuffers.Collect(frameIndex, [&p](RHIBufferHandle buffer) { p.device->DestroyBuffer(buffer); });
+    p.retiredTextures.Collect(frameIndex, [&p](RHITextureHandle texture) { p.device->DestroyTexture(texture); });
+    if (p.readbackPending) {
+        // r.ReSTIR.Readback diagnostic: a synchronous CPU read of this frame's reservoirs, a stall by design.
+        p.device->WaitIdle();
+        auto* data = static_cast<const RestirReservoir*>(p.device->MapBuffer(p.readback));
+        if (data) {
+            for (uint32_t i = 0; i < 20; ++i)
+                UZ_LOG(Renderer, Info, "ReSTIR readback frame={} probe={} light={} M={} W={} sum={}",
+                    p.readbackFrame, i, data[i].sample.lightIndex, data[i].M, data[i].W, data[i].weightSum);
+            p.device->UnmapBuffer(p.readback);
+        }
+        p.readbackPending = false;
+        if (p.histogramPending) {
+            p.LogLightBVHHistogram();
+            p.histogramPending = false;
+        }
+    }
+    PathSceneTables tables;
+    if (!UploadSceneTables(rt, buildCmd, draws, meshes, world, frameIndex, width, height, tables)) return false;
+    auto& entries = tables.entries;
+    auto& directionalLights = tables.directionalLights;
+    const uint32_t instanceCount = tables.instanceCount;
+    const uint32_t slot = frameIndex % 3;
+    const uint32_t lightCount = tables.lightCount;
+    const uint32_t bvhConfigSrv = tables.bvhConfigSrv;
+    const uint32_t histogramUav = tables.histogramUav;
+    const bool lightBVHEnabled = tables.lightBVHEnabled;
+    const uint32_t bvhUniform = tables.bvhUniform;
+    const uint32_t lightSrv = tables.lightSrv;
+    void* mapped = nullptr;
 
     // Grid media: every enabled VolumeComponent (up to kMaxPathVolumes) becomes
     // one PathVolumeGridDesc. The density grid is resolved and uploaded the
@@ -812,10 +864,8 @@ bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hd
     uint32_t volumeSrv = UINT32_MAX;
     if (volumeCount) {
         if (p.volumeCapacity[slot] < volumeCount) {
-            if (p.volumeBuffers[slot].IsValid()) {
-                p.device->WaitIdle();
-                p.device->DestroyBuffer(p.volumeBuffers[slot]);
-            }
+            // GI-09: per-slot buffer, last read kPathTracerFrameSlots frames ago (fence-covered).
+            if (p.volumeBuffers[slot].IsValid()) p.device->DestroyBuffer(p.volumeBuffers[slot]);
             RHIBufferDesc desc{};
             desc.sizeBytes = uint64_t(kMaxPathVolumes) * sizeof(PathVolumeGridDesc);
             desc.stride = sizeof(PathVolumeGridDesc);
@@ -920,22 +970,23 @@ bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hd
     const uint64_t denoiserSignature = signature;
     hash(&unjitteredViewProj, sizeof(unjitteredViewProj));
     if (p.width != width || p.height != height) {
-        p.device->WaitIdle();
-        if (p.restirSurface.IsValid()) p.device->DestroyBuffer(p.restirSurface);
-        if (p.restirInitial.IsValid()) p.device->DestroyBuffer(p.restirInitial);
+        // GI-09: the previous resolution's reservoirs and accumulation are still read by the frames in
+        // flight; they retire and are destroyed kPathTracerFrameSlots frames from now (no WaitIdle).
+        p.retiredBuffers.Retire(p.restirSurface, frameIndex);
+        p.retiredBuffers.Retire(p.restirInitial, frameIndex);
         for (auto& buffer : p.reservoirs) {
-            if (buffer.IsValid()) p.device->DestroyBuffer(buffer);
+            p.retiredBuffers.Retire(buffer, frameIndex);
             buffer = {};
         }
         p.restirSurface = {}; p.restirInitial = {};
-        if (p.giInitial.IsValid()) p.device->DestroyBuffer(p.giInitial);
+        p.retiredBuffers.Retire(p.giInitial, frameIndex);
         for (auto& buffer : p.giReservoirs) {
-            if (buffer.IsValid()) p.device->DestroyBuffer(buffer);
+            p.retiredBuffers.Retire(buffer, frameIndex);
             buffer = {};
         }
         p.giInitial = {};
-        if (p.accumulation.IsValid()) p.device->DestroyTexture(p.accumulation);
-        if (p.compensation.IsValid()) p.device->DestroyTexture(p.compensation);
+        p.retiredTextures.Retire(p.accumulation, frameIndex);
+        p.retiredTextures.Retire(p.compensation, frameIndex);
         RHITextureDesc desc{};
         desc.width = width; desc.height = height;
         desc.format = RHIFormat::RGBA32Float;
@@ -980,6 +1031,7 @@ bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hd
         }
         if (!p.giInitial.IsValid() || !p.giReservoirs[0].IsValid() || !p.giReservoirs[1].IsValid()) return false;
         p.samples = 0;
+        p.giRestirPreviousEnabled = false; // fresh reservoirs hold no history
     }
     const uint32_t resetGeneration = GetPathTracerResetGeneration();
     // Reservoir history is decoupled from the accumulation: a camera-only
@@ -998,9 +1050,21 @@ bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hd
     const bool restirHistoryValid = RestirHistoryValid(historyInputs);
     p.restirFrame = restirHistoryValid ? p.restirFrame + 1u : 0u;
     p.restirPreviousEnabled = restirEnabled != 0u;
+    // GI-06: the GI reservoirs follow the same rule with their own enable flags. Their history used to
+    // be `accumulatedFrames > 0`, and the accumulation resets on every camera move, so GI-ReSTIR
+    // temporal reuse only ever ran for a static camera.
+    RestirHistoryInputs giHistoryInputs = historyInputs;
+    giHistoryInputs.enabled = giRestir;
+    giHistoryInputs.previousEnabled = p.giRestirPreviousEnabled;
+    const bool giHistoryValid = RestirHistoryValid(giHistoryInputs);
+    p.giRestirFrame = giHistoryValid ? p.giRestirFrame + 1u : 0u;
+    p.giRestirPreviousEnabled = giRestir;
+    const uint32_t giRestirFrame = p.giRestirFrame;
     uint32_t restirHistorySrv = 0u;
-    if (restirEnabled) {
-        // Upload last frame's camera; this frame's replaces it for the next frame.
+    uint32_t giHistorySrv = 0u;
+    if (restirEnabled || giRestir) {
+        // Upload last frame's camera; this frame's replaces it for the next frame. Both reservoir
+        // families reproject through it (GI-06).
         static_assert(sizeof(pf->viewProj) == sizeof(RestirCameraHistory::viewProjRows));
         static_assert(sizeof(pf->cameraPos) == sizeof(RestirCameraHistory::cameraPos));
         RestirCameraHistory history = p.restirCamera;
@@ -1024,6 +1088,7 @@ bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hd
             return false;
         }
         if (restirHistoryValid) restirHistorySrv = p.device->GetBufferSRVIndex(p.restirCameras[slot]) + 1u;
+        if (giHistoryValid) giHistorySrv = p.device->GetBufferSRVIndex(p.restirCameras[slot]) + 1u;
         const bool moving = restirHistoryValid && history.cameraMoved != 0u;
         if (moving != p.restirCameraMoving) {
             UZ_LOG(Renderer, Info, "ReSTIR DI: temporal history {} at frame {}",
@@ -1381,6 +1446,13 @@ bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hd
                     constants.accumulationUav = state.device->GetTextureUAVIndex(res.GetTexture(accumulation));
                     constants.compensationUav = state.device->GetTextureUAVIndex(res.GetTexture(compensation));
                     constants.accumulatedFrames = accumulatedFrames;
+                    if (!resolve) {
+                        // GI-06: the reuse passes read last frame's camera (restirHistory = SRV index + 1;
+                        // 0 when the GI history was dropped) and seed from the frames since that drop,
+                        // as the DI reservoir passes do. The resolve keeps the accumulation index.
+                        constants.restirHistory = giHistorySrv;
+                        constants.sampleIndex = giRestirFrame;
+                    }
                     native->SetComputeRoot32BitConstants(0, kRootDwords, &constants, 0);
                     native->SetComputeRootConstantBufferView(1,
                         state.device->GetBufferGPUAddress(perFrame.bufferHandle) + perFrame.offsetBytes);
@@ -1402,7 +1474,7 @@ bool PipelinePathTracerPass::AddPass(rg::RgBuilder& builder, rg::RgResourceId hd
                     if (accumulatedFrames == 0 || accumulatedFrames == 15)
                         UZ_LOG(Renderer, Info, "GI-ReSTIR: {} dispatched {}x{}, history={}, one canonical candidate, 20-frame M cap, visibility-aware reuse",
                             resolve ? "resolve" : spatial ? "spatial (4 neighbors, source-target MIS)" : "temporal",
-                            (width + 7) / 8, (height + 7) / 8, restirConstants.restirHistory);
+                            (width + 7) / 8, (height + 7) / 8, giHistorySrv != 0u ? 1u : 0u);
 #endif
                 });
             });

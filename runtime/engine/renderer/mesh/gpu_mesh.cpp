@@ -86,13 +86,42 @@ static bool UploadColors(IRHIDevice* device, IRHICommandList* cmdList,
     return true;
 }
 
+/// Uploads the optional UV1 side stream (`Mesh::lightmapUVs`, two floats per vertex) as a
+/// bindless `StructuredBuffer<float2>` read by the UZ_LIGHTMAP mesh_vs permutation. A mesh
+/// without the stream keeps `lightmapUVSrvIndex == 0` ("no UV1"); SM5 has no consumer.
+static bool UploadLightmapUVs(IRHIDevice* device, IRHICommandList* cmdList,
+                              UploadContext& upload, const Mesh& mesh, GPUMesh& gpu) {
+    if (mesh.lightmapUVs.empty() || !device->IsBindless()) return true;
+    RHIBufferDesc desc{};
+    desc.sizeBytes = mesh.lightmapUVs.size() * sizeof(float);
+    desc.stride = 2 * sizeof(float);
+    desc.usage = RHIBufferUsage::StructuredBuffer | RHIBufferUsage::CopyDst;
+    desc.memory = RHIMemoryType::Default;
+    desc.debugName = "GPUMesh_LightmapUVs";
+    gpu.lightmapUVBuffer = device->CreateBuffer(desc);
+    if (!gpu.lightmapUVBuffer.IsValid()) return false;
+    if (!upload.UploadBuffer(cmdList, gpu.lightmapUVBuffer, mesh.lightmapUVs.data(), desc.sizeBytes)) {
+        SafeDestroyBuffer(device, gpu.lightmapUVBuffer);
+        return false;
+    }
+    gpu.lightmapUVSrvIndex = device->GetBufferSRVIndex(gpu.lightmapUVBuffer);
+    return true;
+}
+
+/// The UV1 side stream must carry exactly two floats per vertex when present.
+static bool LightmapUVsConsistent(const Mesh& mesh) {
+    return mesh.lightmapUVs.empty()
+        || mesh.lightmapUVs.size() == static_cast<size_t>(mesh.GetVertexCount()) * 2;
+}
+
 GPUMesh UploadMesh(IRHIDevice* device, IRHICommandList* cmdList, const Mesh& mesh) {
     if (!device || !cmdList) {
         UZ_LOG(Renderer, Error, "UploadMesh: null device or command list");
         return {};
     }
 
-    if (!mesh.IsValid() || (!mesh.vertexColors.empty() && mesh.vertexColors.size() != mesh.GetVertexCount())) {
+    if (!mesh.IsValid() || (!mesh.vertexColors.empty() && mesh.vertexColors.size() != mesh.GetVertexCount())
+        || !LightmapUVsConsistent(mesh)) {
         UZ_LOG(Renderer, Error, "UploadMesh: invalid mesh (failed IsValid check)");
         return {};
     }
@@ -142,6 +171,14 @@ GPUMesh UploadMesh(IRHIDevice* device, IRHICommandList* cmdList, const Mesh& mes
         UZ_LOG(Renderer, Error, "UploadMesh: failed to upload color stream");
         SafeDestroyBuffer(device, result.vertexBuffer);
         SafeDestroyBuffer(device, result.indexBuffer);
+        return {};
+    }
+
+    if (!UploadLightmapUVs(device, cmdList, upload, mesh, result)) {
+        UZ_LOG(Renderer, Error, "UploadMesh: failed to upload lightmap UV stream");
+        SafeDestroyBuffer(device, result.vertexBuffer);
+        SafeDestroyBuffer(device, result.indexBuffer);
+        SafeDestroyBuffer(device, result.colorBuffer);
         return {};
     }
 
@@ -198,7 +235,8 @@ DeferredMeshUpload UploadMeshDeferred(IRHIDevice* device, IRHICommandList* cmdLi
         return result;
     }
 
-    if (!mesh.IsValid() || (!mesh.vertexColors.empty() && mesh.vertexColors.size() != mesh.GetVertexCount())) {
+    if (!mesh.IsValid() || (!mesh.vertexColors.empty() && mesh.vertexColors.size() != mesh.GetVertexCount())
+        || !LightmapUVsConsistent(mesh)) {
         UZ_LOG(Renderer, Error, "UploadMeshDeferred: invalid mesh (failed IsValid check)");
         return result;
     }
@@ -244,6 +282,14 @@ DeferredMeshUpload UploadMeshDeferred(IRHIDevice* device, IRHICommandList* cmdLi
         UZ_LOG(Renderer, Error, "UploadMeshDeferred: failed to upload color stream");
         SafeDestroyBuffer(device, result.mesh.vertexBuffer);
         SafeDestroyBuffer(device, result.mesh.indexBuffer);
+        return result;
+    }
+
+    if (!UploadLightmapUVs(device, cmdList, result.upload, mesh, result.mesh)) {
+        UZ_LOG(Renderer, Error, "UploadMeshDeferred: failed to upload lightmap UV stream");
+        SafeDestroyBuffer(device, result.mesh.vertexBuffer);
+        SafeDestroyBuffer(device, result.mesh.indexBuffer);
+        SafeDestroyBuffer(device, result.mesh.colorBuffer);
         return result;
     }
 
@@ -341,6 +387,8 @@ void DestroyGPUMesh(IRHIDevice* device, GPUMesh& gpuMesh) {
     SafeDestroyBuffer(device, gpuMesh.indexBuffer);
     SafeDestroyBuffer(device, gpuMesh.colorBuffer);
     gpuMesh.colorSrvIndex = 0;
+    SafeDestroyBuffer(device, gpuMesh.lightmapUVBuffer);
+    gpuMesh.lightmapUVSrvIndex = 0;
 
     // Destroy the SDF 3D texture if it was baked for this mesh.
     if (gpuMesh.sdf.texture3D.IsValid()) {

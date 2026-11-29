@@ -16,6 +16,7 @@
 #include "skeleton_io.h"
 #include "uzmesh_format.h"
 #include "uzsdf_format.h"
+#include "lightmap_uv_generator.h"
 
 #include <ufbx.h>
 #include <meshoptimizer.h>
@@ -1127,7 +1128,7 @@ const char* FbxImporter::Name() const {
 }
 
 uint32_t FbxImporter::Version() const {
-    return 17; // v17: restore winding flip for non-Identity remaps (RH→LH CCW→CW)
+    return 18; // UV1 import and opt-in xatlas generation.
 }
 
 const std::vector<std::string>& FbxImporter::Extensions() const {
@@ -1137,7 +1138,7 @@ const std::vector<std::string>& FbxImporter::Extensions() const {
 AssetImportResult FbxImporter::Import(
     const std::vector<uint8_t>& sourceData,
     const std::string& sourceName,
-    const AssetImportOptions& /*options*/) {
+    const AssetImportOptions& options) {
     UZ_PROFILE_FUNCTION();
 
     AssetImportResult result;
@@ -1244,6 +1245,8 @@ AssetImportResult FbxImporter::Import(
 
     const bool hasNormals = hasMesh && mesh->vertex_normal.exists;
     const bool hasUVs = hasMesh && mesh->vertex_uv.exists;
+    const bool hasUV1 = hasMesh && mesh->uv_sets.count > 1 &&
+        mesh->uv_sets.data[1].vertex_uv.exists;
 
     // ── Detect skinned mesh and extract skeleton ──
     const bool isSkinned = hasMesh && (mesh->skin_deformers.count > 0);
@@ -1354,6 +1357,7 @@ AssetImportResult FbxImporter::Import(
     // with contiguous index ranges in the final buffer.
 
     std::vector<VertexPosNormUV> allVertices;
+    std::vector<float> lightmapUVs;
     std::vector<uint32_t> allIndices;
     std::vector<UzMeshSubmesh> submeshes;
 
@@ -1466,6 +1470,19 @@ AssetImportResult FbxImporter::Import(
 
                 const uint32_t vertIdx = static_cast<uint32_t>(groupVertices.size());
                 groupVertices.push_back(vert);
+                if (hasUV1) {
+                    // ufbx normalizes every UV set to face-corner indices,
+                    // including ByVertex and IndexToDirect source mappings.
+                    ufbx_panic panic{};
+                    const auto uv = ufbx_catch_get_vertex_vec2(
+                        &panic, &mesh->uv_sets.data[1].vertex_uv, cornerIdx);
+                    if (panic.did_panic) {
+                        result.error = "Invalid FBX lightmap UV attribute";
+                        return result;
+                    }
+                    lightmapUVs.push_back(static_cast<float>(uv.x));
+                    lightmapUVs.push_back(1.0f - static_cast<float>(uv.y));
+                }
                 groupIndices.push_back(vertIdx);
 
                 // Extract per-vertex bone weights for skinned meshes
@@ -1559,11 +1576,58 @@ AssetImportResult FbxImporter::Import(
         allTangents.resize(allVertices.size() * 4, 0.0f);
     }
 
+    if (options.generateLightmapUVs && !hasUV1) {
+        std::vector<float> positions(allVertices.size() * 3), normals(positions.size());
+        std::vector<float> uv0(allVertices.size() * 2);
+        for (size_t i = 0; i < allVertices.size(); ++i) {
+            std::copy_n(allVertices[i].position, 3, positions.data() + i * 3);
+            std::copy_n(allVertices[i].normal, 3, normals.data() + i * 3);
+            std::copy_n(allVertices[i].uv, 2, uv0.data() + i * 2);
+        }
+        auto generated = GenerateLightmapUVs({positions.data(), normals.data(), uv0.data(),
+            allIndices.data(), static_cast<uint32_t>(allVertices.size()),
+            static_cast<uint32_t>(allIndices.size())});
+        if (!generated.success) {
+            result.error = generated.error;
+            return result;
+        }
+        std::vector<VertexPosNormUV> vertices(generated.vertexCount);
+        std::vector<float> tangents(generated.vertexCount * 4);
+        auto boneIndices = allBoneIndices;
+        auto boneWeights = allBoneWeights;
+        if (isSkinned) {
+            allBoneIndices.resize(generated.vertexCount);
+            allBoneWeights.resize(generated.vertexCount);
+        }
+        for (size_t i = 0; i < vertices.size(); ++i) {
+            const auto source = generated.vertexRemap[i];
+            vertices[i] = allVertices[source];
+            std::copy_n(allTangents.data() + source * 4, 4, tangents.data() + i * 4);
+            if (isSkinned) {
+                allBoneIndices[i] = boneIndices[source];
+                allBoneWeights[i] = boneWeights[source];
+            }
+        }
+        allVertices = std::move(vertices);
+        allTangents = std::move(tangents);
+        allIndices = std::move(generated.indices);
+        lightmapUVs = std::move(generated.uvs);
+    }
+
     // ── Meshopt: optimize vertex cache ordering ──
     std::vector<uint32_t> optimizedIndices(allIndices.size());
     meshopt_optimizeVertexCache(
         optimizedIndices.data(), allIndices.data(),
         allIndices.size(), allVertices.size());
+    if (!lightmapUVs.empty()) {
+        for (const auto& sub : submeshes)
+            meshopt_optimizeVertexCache(optimizedIndices.data() + sub.indexOffset,
+                allIndices.data() + sub.indexOffset, sub.indexCount, allVertices.size());
+    }
+    std::vector<uint32_t> uvRemap(allVertices.size());
+    if (!lightmapUVs.empty())
+        meshopt_optimizeVertexFetchRemap(uvRemap.data(), optimizedIndices.data(),
+            optimizedIndices.size(), allVertices.size());
 
     // ── Meshopt: optimize vertex fetch (reorders vertices for cache locality) ──
     std::vector<VertexPosNormUV> optimizedVertices(allVertices.size());
@@ -1580,6 +1644,15 @@ AssetImportResult FbxImporter::Import(
     meshopt_optimizeVertexFetchRemap(
         remap.data(), optimizedIndices.data(),
         optimizedIndices.size(), allVertices.size());
+    if (!lightmapUVs.empty()) {
+        remap = uvRemap;
+        std::vector<float> reordered(finalVertexCount * 2);
+        for (size_t i = 0; i < allVertices.size(); ++i)
+            if (remap[i] < finalVertexCount)
+                std::copy_n(lightmapUVs.data() + i * 2, 2, reordered.data() + remap[i] * 2);
+        lightmapUVs = std::move(reordered);
+        for (auto& sub : submeshes) sub.vertexOffset = 0;
+    }
 
     std::vector<float> remappedTangents(finalVertexCount * 4, 0.f);
     for (size_t oldIdx = 0; oldIdx < allVertices.size(); ++oldIdx) {
@@ -1669,7 +1742,7 @@ AssetImportResult FbxImporter::Import(
         static auto* cv_PackedNormals = UZ_CVAR_BOOL("r.Mesh.PackedNormals", false,
             "Export meshes with packed int8x4 normals/tangents (32B vs 48B)");
 
-        if (cv_PackedNormals->value >= 0.5f) {
+        if (cv_PackedNormals->value >= 0.5f && lightmapUVs.empty()) {
             // Packed format: 32 bytes/vertex (33% savings)
             finalVertexStride = sizeof(VertexPacked);
             std::vector<VertexPacked> packedVertices(finalVertexCount);
@@ -1829,8 +1902,8 @@ AssetImportResult FbxImporter::Import(
         }
     }
 
-    if (isSkinned) {
-        // ── Skinned path: use WriteUzMesh (UZMS format) with skeleton reference ──
+    if (isSkinned || !lightmapUVs.empty()) {
+        // UZMS supports both skeletal data and the optional UV1 side stream.
         // Concatenate all LOD indices into a single index buffer
         const size_t lod0IndexCount = optimizedIndices.size();
         size_t totalIndexCount = lod0IndexCount;
@@ -1883,7 +1956,8 @@ AssetImportResult FbxImporter::Import(
         }
 
         UzMeshHeader uzHeader;
-        uzHeader.flags = kUzMeshFlag_Skinned;
+        uzHeader.flags = (isSkinned ? kUzMeshFlag_Skinned : 0) |
+            (lightmapUVs.empty() ? 0 : kUzMeshFlag_HasLightmapUV);
         uzHeader.lodCount = totalLODCount;
         uzHeader.totalSubmeshCount = static_cast<uint32_t>(submeshes.size());
         uzHeader.vertexCount = static_cast<uint32_t>(finalVertexCount);
@@ -1891,55 +1965,64 @@ AssetImportResult FbxImporter::Import(
         uzHeader.vertexStride = finalVertexStride;
         uzHeader.indexStride = 4;
 
-        result.data = WriteUzMesh(uzHeader, lods, submeshes, finalVertexData, indexBytes, skeletonPath);
+        result.data = WriteUzMesh(uzHeader, lods, submeshes, finalVertexData, indexBytes,
+            skeletonPath, lightmapUVs);
 
-        // Write .uzskel sidecar
-        std::vector<uint8_t> skelData = WriteSkeleton(skelResult.skeleton);
-        if (!skelData.empty()) {
-            AssetImportSidecar skelSidecar;
-            skelSidecar.extension = ".uzskel";
-            skelSidecar.data = std::move(skelData);
-            result.sidecars.push_back(std::move(skelSidecar));
-        }
-
-        // Also extract any animation curves that live inside the main FBX.
-        // Sidecars get synthesized extensions like ".idle.uzanim".
-        if (hasAnimStacks) {
-            auto clips = ExtractAnimations(scene, skelResult.skeleton, 30.0f);
-            for (auto& clip : clips) {
-                const std::string tag = SanitizeClipName(clip.name);
-                AssetImportSidecar sc;
-                sc.extension = "." + (tag.empty() ? "clip" : tag) + ".uzanim";
-                sc.data = WriteAnimation(clip);
-                result.sidecars.push_back(std::move(sc));
+        if (isSkinned) {
+            // Skeleton sidecars, animation and weight diagnostics require bone data.
+            std::vector<uint8_t> skelData = WriteSkeleton(skelResult.skeleton);
+            if (!skelData.empty()) {
+                AssetImportSidecar skelSidecar;
+                skelSidecar.extension = ".uzskel";
+                skelSidecar.data = std::move(skelData);
+                result.sidecars.push_back(std::move(skelSidecar));
             }
-        }
 
-        // Verification logging: bone weight distribution
-        uint32_t influenceCount[5] = {0, 0, 0, 0, 0};
-        for (size_t i = 0; i < finalVertexCount; ++i) {
-            uint32_t count = 0;
-            for (uint32_t j = 0; j < 4; ++j) {
-                if (remappedBoneWeights[i][j] > 0) {
-                    ++count;
+            // Also extract any animation curves that live inside the main FBX.
+            // Sidecars get synthesized extensions like ".idle.uzanim".
+            if (hasAnimStacks) {
+                auto clips = ExtractAnimations(scene, skelResult.skeleton, 30.0f);
+                for (auto& clip : clips) {
+                    const std::string tag = SanitizeClipName(clip.name);
+                    AssetImportSidecar sc;
+                    sc.extension = "." + (tag.empty() ? "clip" : tag) + ".uzanim";
+                    sc.data = WriteAnimation(clip);
+                    result.sidecars.push_back(std::move(sc));
                 }
             }
-            if (count <= 4) {
-                influenceCount[count]++;
+
+            // Verification logging: bone weight distribution
+            uint32_t influenceCount[5] = {0, 0, 0, 0, 0};
+            for (size_t i = 0; i < finalVertexCount; ++i) {
+                uint32_t count = 0;
+                for (uint32_t j = 0; j < 4; ++j) {
+                    if (remappedBoneWeights[i][j] > 0) {
+                        ++count;
+                    }
+                }
+                if (count <= 4) {
+                    influenceCount[count]++;
+                }
             }
+
+            UZ_LOG(Asset, Info,
+                   "Skinned mesh '{}': {} bones, skeleton='{}', weight distribution: "
+                   "1-bone={}, 2-bone={}, 3-bone={}, 4-bone={}",
+                   sourceName, skelResult.skeleton.GetBoneCount(), skeletonPath,
+                   influenceCount[1], influenceCount[2], influenceCount[3], influenceCount[4]);
+
+            UZ_LOG(Asset, Info,
+                   "Imported FBX '{}': {} vertices ({}B stride), {} indices, {} LODs, {} submeshes, "
+                   "{} materials, {} bytes [SKINNED]",
+                   sourceName, finalVertexCount, finalVertexStride, totalIndexCount,
+                   totalLODCount, submeshes.size(), result.materials.size(), result.data.size());
+        } else {
+            UZ_LOG(Asset, Info,
+                   "Imported FBX '{}': {} vertices ({}B stride), {} indices, {} LODs, "
+                   "{} submeshes, {} materials, {} bytes [UV1]",
+                   sourceName, finalVertexCount, finalVertexStride, totalIndexCount,
+                   totalLODCount, submeshes.size(), result.materials.size(), result.data.size());
         }
-
-        UZ_LOG(Asset, Info,
-               "Skinned mesh '{}': {} bones, skeleton='{}', weight distribution: "
-               "1-bone={}, 2-bone={}, 3-bone={}, 4-bone={}",
-               sourceName, skelResult.skeleton.GetBoneCount(), skeletonPath,
-               influenceCount[1], influenceCount[2], influenceCount[3], influenceCount[4]);
-
-        UZ_LOG(Asset, Info,
-               "Imported FBX '{}': {} vertices ({}B stride), {} indices, {} LODs, {} submeshes, "
-               "{} materials, {} bytes [SKINNED]",
-               sourceName, finalVertexCount, finalVertexStride, totalIndexCount,
-               totalLODCount, submeshes.size(), result.materials.size(), result.data.size());
     } else {
         // ── Static path: use old UZMH format (MeshHeader, 128 bytes) ──
         // This preserves exact compatibility with LoadMeshFromMemory().

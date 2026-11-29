@@ -17,7 +17,7 @@
 /// 8. Write via WriteUzMesh with a single LOD and N submeshes
 ///
 /// # Options
-/// No importer-specific options. All fields in `AssetImportOptions` are ignored.
+/// `generateLightmapUVs` opts into xatlas generation for missing UV1.
 ///
 /// # Platform
 /// Cross-platform — no platform-specific dependencies.
@@ -44,7 +44,7 @@ public:
     /// Returns `"mesh"` — the unique importer name.
     [[nodiscard]] const char* Name() const override;
 
-    /// Returns the current importer version (currently `2`).
+    /// Returns the current importer version (currently `3`).
     ///
     /// Bump when import logic or .uzmesh output format changes.
     /// v2: multi-submesh, tangent generation, material extraction.
@@ -64,7 +64,7 @@ public:
     /// * `sourceData` - Raw bytes of the .glb or .gltf file.
     /// * `sourceName` - Filename used for format detection (.glb vs .gltf)
     ///   and error messages.
-    /// * `options` - Ignored — mesh import has no configurable options.
+    /// * `options` - `generateLightmapUVs` enables generation for missing UV1.
     ///
     /// # Returns
     /// On success: `result.data` contains the complete .uzmesh binary,

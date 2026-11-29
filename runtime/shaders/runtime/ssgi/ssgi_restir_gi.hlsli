@@ -42,7 +42,7 @@ cbuffer SSGIRestirRoot : register(b0) {
     uint g_spatialSamples;        ///< neighbours per pixel (r.GI.ReSTIR.Spatial)
     uint g_spatialRadiusBits;     ///< float: neighbour disk radius in half-resolution pixels
     uint g_surfaceCacheParamsSrv; ///< Phase D stage 3: StructuredBuffer<SurfaceCacheParams> SRV (0xffffffff = no cache)
-    uint g_reserved1;
+    uint g_velocitySrv;           ///< r.SSGI.TemporalVelocity (GI-05): the GBuffer velocity SRV; 0xffffffff = reproject through g_previousViewProj alone
 };
 #define UZ_SSGI_SURFACE_CACHE_PARAMS_SRV g_surfaceCacheParamsSrv
 #include "ssgi_world_gather.hlsli"
@@ -178,11 +178,27 @@ bool SsgiRestirCompatible(SsgiRestirSurface receiver, SsgiRestirSurface source, 
 
 /// Half-resolution pixel of the previous frame that saw `position` (the gather's lattice:
 /// full pixel 2*p+0.5 maps to half coordinate (uv*fullSize-0.5)/2), nearest tap.
-bool SsgiRestirReproject(float3 position, uint2 size, uint2 fullSize, out uint2 previousPixel) {
+/// With the GBuffer velocity bound (r.SSGI.TemporalVelocity, GI-05) the previous pixel is the one this
+/// SURFACE POINT was drawn at - camera and object motion, the convention of ssgi_temporal_accum_cs -
+/// and `moving` reports a surface that moved relative to the world (the velocity's pixel more than
+/// one full pixel from the static reprojection); the caller relaxes its receiver-plane gate there,
+/// since the stored source surface is where the point WAS. Unbound (0xffffffff): the static
+/// reprojection, `moving` false.
+bool SsgiRestirReproject(float3 position, uint2 pixel, uint2 size, uint2 fullSize,
+                         out uint2 previousPixel, out bool moving) {
     previousPixel = 0u;
+    moving = false;
     float4 clip = mul(float4(position, 1.0), g_previousViewProj);
     if (clip.w <= 0.0) return false;
     float2 uv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
+    if (g_velocitySrv != 0xffffffffu) {
+        Texture2D<float2> velocityTex = ResourceDescriptorHeap[g_velocitySrv];
+        const int2 fullPixel = SurfacePixel(int2(pixel), fullSize);
+        const float2 motion = velocityTex.Load(int3(fullPixel, 0));
+        const float2 velocityUV = (float2(fullPixel) + 0.5 - motion) / float2(fullSize);
+        moving = length((velocityUV - uv) * float2(fullSize)) > 1.0;
+        uv = velocityUV;
+    }
     if (any(uv < 0.0) || any(uv >= 1.0)) return false;
     float2 lattice = (uv * float2(fullSize) - 0.5) * 0.5;
     int2 p = clamp(int2(round(lattice)), int2(0, 0), int2(size) - 1);

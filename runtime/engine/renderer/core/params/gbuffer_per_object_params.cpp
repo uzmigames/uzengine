@@ -6,8 +6,8 @@
 #include <cstddef>
 
 // Verify byte identity between GBufferPerObjectParams scalar section and PerObjectCB.
-static_assert(sizeof(uz::PerObjectCB) == 256,
-              "PerObjectCB size must be 256 bytes");
+static_assert(sizeof(uz::PerObjectCB) == 512,
+              "PerObjectCB includes an aligned lightmap tail");
 static_assert(offsetof(uz::GBufferPerObjectParams, albedoIndex) == offsetof(uz::PerObjectCB, albedoIndex),
               "albedoIndex offset mismatch");
 static_assert(offsetof(uz::GBufferPerObjectParams, emissiveIndex) == offsetof(uz::PerObjectCB, emissiveIndex),
@@ -47,7 +47,7 @@ static constexpr uint32_t kMetallicSlot  = 3;
 static constexpr uint32_t kAoSlot        = 4;
 static constexpr uint32_t kEmissiveSlot  = 5;
 
-const ShaderParameterMetadata& GBufferPerObjectParams::GetMetadata()
+const ShaderParameterMetadata& GBufferPerObjectParams::GetMetadata(bool lightmap)
 {
     static const ShaderParamMember kMembers[] = {
         // ── Scalar members (bulk-copied via cbSize) ──
@@ -96,7 +96,10 @@ const ShaderParameterMetadata& GBufferPerObjectParams::GetMetadata()
         0,    // uavCount
     };
 
-    return kMetadata;
+    static const ShaderParameterMetadata kLightmapMetadata = {
+        kMembers, sizeof(kMembers) / sizeof(kMembers[0]), sizeof(PerObjectCB), 6, 0, 0,
+    };
+    return lightmap ? kLightmapMetadata : kMetadata;
 }
 
 } // namespace uz

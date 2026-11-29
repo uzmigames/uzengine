@@ -105,6 +105,10 @@ UZ_REGISTER_COMPONENT_SERIALIZER(volumetric_clouds, uz::VolumetricCloudsComponen
         c.shadowResolution = uz::json::Uint(j, "shadow_resolution", defaults.shadowResolution);
         c.shadowDistance = uz::json::Float(j, "shadow_distance", defaults.shadowDistance);
 
+        // Atmospheric light transmittance
+        c.usePerSampleAtmosphericLightTransmittance = uz::json::Bool(
+            j, "use_per_sample_atmospheric_light_transmittance", defaults.usePerSampleAtmosphericLightTransmittance);
+
         // Control
         c.enabled = uz::json::Bool(j, "enabled", defaults.enabled);
         world.GetRegistry().emplace<uz::VolumetricCloudsComponent>(entt, std::move(c));
@@ -182,6 +186,9 @@ UZ_REGISTER_COMPONENT_SERIALIZER(volumetric_clouds, uz::VolumetricCloudsComponen
         j["shadow_cascade_count"] = c->shadowCascadeCount;
         j["shadow_resolution"] = c->shadowResolution;
         j["shadow_distance"] = c->shadowDistance;
+
+        // Atmospheric light transmittance
+        j["use_per_sample_atmospheric_light_transmittance"] = c->usePerSampleAtmosphericLightTransmittance;
 
         // Control
         j["enabled"] = c->enabled;

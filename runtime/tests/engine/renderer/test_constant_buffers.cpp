@@ -87,20 +87,24 @@ TEST(PerFrameCB, MemcpyRoundTrip) {
 // PerObjectCB layout
 // ─────────────────────────────────────────────────────────────────────────────
 
-TEST(PerObjectCB, SizeIs256Bytes) {
-    EXPECT_EQ(sizeof(PerObjectCB), 256u);
+TEST(PerObjectCB, SizeIncludesOptionalLightmapTail) {
+    EXPECT_EQ(sizeof(PerObjectCB), 512u);
+    EXPECT_EQ(offsetof(PerObjectCB, lightmapScaleBias), 256u);
+    EXPECT_EQ(offsetof(PerObjectCB, lightmapAtlasIndex), 272u);
+    EXPECT_EQ(GBufferPerObjectParams::GetMetadata().cbSize, 256u);
+    EXPECT_EQ(GBufferPerObjectParams::GetMetadata(true).cbSize, 512u);
 }
 
-TEST(GBufferPerObjectParams, IsPerObjectCB_WithHandlesAt256) {
+TEST(GBufferPerObjectParams, IsPerObjectCB_WithHandlesAfterLightmapTail) {
     EXPECT_TRUE((std::is_base_of_v<PerObjectCB, GBufferPerObjectParams>));
     EXPECT_TRUE(std::is_standard_layout_v<PerObjectCB>);
     EXPECT_EQ(offsetof(GBufferPerObjectParams, albedoTexture), sizeof(PerObjectCB));
-    EXPECT_EQ(offsetof(GBufferPerObjectParams, albedoTexture), 256u);
-    EXPECT_EQ(offsetof(GBufferPerObjectParams, normalTexture), 264u);
-    EXPECT_EQ(offsetof(GBufferPerObjectParams, roughnessTexture), 272u);
-    EXPECT_EQ(offsetof(GBufferPerObjectParams, metallicTexture), 280u);
-    EXPECT_EQ(offsetof(GBufferPerObjectParams, aoTexture), 288u);
-    EXPECT_EQ(offsetof(GBufferPerObjectParams, emissiveTexture), 296u);
+    EXPECT_EQ(offsetof(GBufferPerObjectParams, albedoTexture), 512u);
+    EXPECT_EQ(offsetof(GBufferPerObjectParams, normalTexture), 520u);
+    EXPECT_EQ(offsetof(GBufferPerObjectParams, roughnessTexture), 528u);
+    EXPECT_EQ(offsetof(GBufferPerObjectParams, metallicTexture), 536u);
+    EXPECT_EQ(offsetof(GBufferPerObjectParams, aoTexture), 544u);
+    EXPECT_EQ(offsetof(GBufferPerObjectParams, emissiveTexture), 552u);
 
     GBufferPerObjectParams params{};
     EXPECT_EQ(static_cast<const void*>(static_cast<const PerObjectCB*>(&params)),

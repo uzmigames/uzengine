@@ -144,7 +144,12 @@ cbuffer CloudCB : register(b2) {
     float g_heightCumulusStart;
     float g_lightMarchHeightScale;
     float g_aerialPerspectiveDensity;
-    float4 _layerReserved[25];
+    // Atmospheric light transmittance (phase2-volumetric-clouds-ue5-parity I.1-I.3, review CLD-01).
+    uint  g_transmittanceLutSrv;      // offset 624: sky transmittance LUT SRV (0xFFFFFFFF = none)
+    float g_atmosphereBottomKm;       // offset 628
+    float g_atmosphereTopKm;          // offset 632
+    uint  g_perSampleTransmittance;   // offset 636: 1 = sample the LUT per march step
+    float4 _layerReserved[24];
 };
 
 SamplerState linearSampler : register(s3);
@@ -165,6 +170,8 @@ static const float EXT_EPS = 1e-7f;
 /// @ref Bruneton 2008 — offset to avoid surface intersection
 /// @constants 0.005 km = 5 meters
 static const float PLANET_RADIUS_OFFSET_KM = 0.005f;
+
+#include "cloud_sun_transmittance.hlsli"
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Ray-Sphere Intersection
@@ -289,7 +296,8 @@ float CloudPhase(float cosTheta, float eccentricityScale) {
 
 /// @ref Oz & Kulla 2017 "Production Volume Rendering"
 /// @constants kMaxOctaves=8; scattering, extinction and eccentricity attenuation a=b=c=0.5.
-float3 EvaluateMultiScattering(float opticalDepthToSun, float cosTheta) {
+/// `sunLight`: the sun illuminance after atmospheric transmittance (cloud_sun_transmittance.hlsli).
+float3 EvaluateMultiScattering(float opticalDepthToSun, float cosTheta, float3 sunLight) {
     float3 radiance = 0.0f;
     float a = 1.0f;
     float b = 1.0f;
@@ -298,7 +306,7 @@ float3 EvaluateMultiScattering(float opticalDepthToSun, float cosTheta) {
     [loop]
     for (uint octave = 0; octave < min(g_multiScatterOctaves, kMaxOctaves); ++octave) {
         float beerLambert = exp(-opticalDepthToSun * b);
-        radiance += a * beerLambert * CloudPhase(cosTheta, c) * g_sunColor;
+        radiance += a * beerLambert * CloudPhase(cosTheta, c) * sunLight;
         a *= 0.5f;
         b *= 0.5f;
         c *= 0.5f;
@@ -569,6 +577,10 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     // ── Phase function ──
     float3 sunDir = normalize(g_sunDir);
     float cosTheta = dot(rayDir, sunDir);
+    // Sun reaching the layer (UE5 bUsePerSampleAtmosphericLightTransmittance, review CLD-01): the sky
+    // transmittance LUT toward the sun at the view ray's entry point, or at every sample when the component
+    // asks for it; zero where the planet eclipses the sun.
+    float3 sunLight = g_sunColor * CloudTransmittanceToSun(cameraSkyKm + rayDir * tNear, sunDir);
 
     // ── Ray march (Frostbite analytical integration) ──
     /// @ref Hillaire 2020 — (S - S*T)/max(ext, eps)
@@ -620,7 +632,9 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 #else
         opticalDepthToSun = LightMarch(samplePos, sunDir, innerRadius, outerRadius, g_layerHeightKm);
 #endif
-        float3 radiance = EvaluateMultiScattering(opticalDepthToSun, cosTheta);
+        float3 sampleSunLight = g_perSampleTransmittance != 0
+            ? g_sunColor * CloudTransmittanceToSun(samplePos, sunDir) : sunLight;
+        float3 radiance = EvaluateMultiScattering(opticalDepthToSun, cosTheta, sampleSunLight);
 
         /// @ref Oz & Kulla 2017 "Production Volume Rendering" — isotropic sky source.
         /// sh_projection.cpp packs E/pi, not a solid-angle-integrated volume

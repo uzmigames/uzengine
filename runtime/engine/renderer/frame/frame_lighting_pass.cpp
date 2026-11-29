@@ -173,8 +173,10 @@ RHIPipelineHandle SceneRenderer::EnsureRectLightLightingPipeline(bool cloudGroun
 // visibility the denoiser wrote (frame_lighting.cpp) instead of estimating it. The stock pipelines and their DXIL are
 // untouched, so the CVar off renders what it rendered before.
 RHIPipelineHandle SceneRenderer::EnsureSunShadowDenoiseLightingPipeline(bool cloudGroundShadows, bool rectLights,
-                                                                        bool shapedLights, bool areaShadows) {
-    const int slot = (cloudGroundShadows ? 1 : 0) + (rectLights ? 2 : 0) + (shapedLights ? 4 : 0) + (areaShadows ? 8 : 0);
+                                                                        bool shapedLights, bool areaShadows,
+                                                                        bool denoise, bool lightmap) {
+    const int slot = (cloudGroundShadows ? 1 : 0) + (rectLights ? 2 : 0) + (shapedLights ? 4 : 0)
+                   + (areaShadows ? 8 : 0) + (denoise ? 16 : 0) + (lightmap ? 32 : 0);
     if (m_sunShadowDenoiseLightingPipeline[slot].IsValid()) return m_sunShadowDenoiseLightingPipeline[slot];
     if (m_sunShadowDenoisePipelineFailed[slot]) return RHIPipelineHandle::Invalid();
 
@@ -188,8 +190,10 @@ RHIPipelineHandle SceneRenderer::EnsureSunShadowDenoiseLightingPipeline(bool clo
         if (shapedLights) defines += "UZ_SHAPED_LIGHTS=1;";
         if (areaShadows) defines += "UZ_AREA_LIGHT_SHADOWS=1;";
     }
-    defines += "UZ_SHADOW_DENOISE=1";
-    m_sunShadowDenoiseLightingPS[slot] = m_shaderMgr->CreateShaderWithDefines(EngineShader::DeferredLightingPS,
+    if (denoise) defines += "UZ_SHADOW_DENOISE=1;";
+    if (lightmap) defines += "UZ_LIGHTMAP=1;";
+    m_sunShadowDenoiseLightingPS[slot] = m_shaderMgr->CreateShaderWithDefines(
+        lightmap ? EngineShader::LightmapDeferredLightingPS : EngineShader::DeferredLightingPS,
         RHIShaderStage::Pixel, defines.c_str());
     if (!m_rectLightFullscreenVS.IsValid() || !m_sunShadowDenoiseLightingPS[slot].IsValid()) {
         UZ_LOG(Renderer, Error, "SceneRenderer: lighting permutation '{}' failed to compile; r.Shadows.SoftPCSS.Denoise "
@@ -319,12 +323,19 @@ void SceneRenderer::RegisterDeferredLightingPass(rg::RgBuilder& rgBuilder, Frame
         }
         // r.Shadows.SoftPCSS.Denoise: the same permutation with UZ_SHADOW_DENOISE when the denoiser registered its
         // output for this frame (RegisterSunShadowDenoisePass); a failed build keeps the pipeline chosen above.
-        if (ctx.bindless && m_sunShadowDenoiseSrv != UINT32_MAX) {
+        if (ctx.bindless && (m_sunShadowDenoiseSrv != UINT32_MAX || ctx.lightmapMode != 0)) {
+            const bool denoise = m_sunShadowDenoiseSrv != UINT32_MAX;
             const RHIPipelineHandle denoisePso = EnsureSunShadowDenoiseLightingPipeline(
-                lightDesc.cloudShadowCascadeCount != 0, rectPermutation, rectShaped, rectAreaShadows);
+                lightDesc.cloudShadowCascadeCount != 0, rectPermutation, rectShaped, rectAreaShadows,
+                denoise, ctx.lightmapMode != 0);
             if (denoisePso.IsValid()) {
                 lightDesc.pipeline          = denoisePso;
                 lightDesc.sunShadowSrvIndex = m_sunShadowDenoiseSrv;
+                if (ctx.lightmapMode != 0) {
+                    lightDesc.lightmapResource = ctx.lightmapRes;
+                    lightDesc.lightmapSrvIndex = m_gbuffer.lightmapSRV;
+                    lightDesc.lightmapMode = ctx.lightmapMode;
+                }
             }
         }
         lightDesc.albedoSrvIndex      = m_gbuffer.albedoSRV;

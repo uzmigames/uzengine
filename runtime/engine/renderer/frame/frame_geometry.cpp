@@ -97,6 +97,8 @@ static void RegisterInitIndirectArgsPass(
 
 void SceneRenderer::RegisterGeometryPasses(rg::RgBuilder& rgBuilder, FrameContext& ctx) {
     UZ_PROFILE_FUNCTION();
+    // Without a geometry pass RT4 has no writer this frame.
+    if (m_meshes.empty()) ctx.lightmapMode = 0;
 
     const bool bindless = ctx.bindless;
     auto* pipelines = ctx.pipelines;
@@ -288,6 +290,11 @@ void SceneRenderer::RegisterGeometryPasses(rg::RgBuilder& rgBuilder, FrameContex
 
             // ── GBuffer Pass ─────────────────────────────────────────────
             GBufferPassDesc gbDesc{};
+            if (ctx.lightmapMode != 0 && ctx.lightmapRes.IsValid()) {
+                gbDesc.lightmapPipeline = pipelines->GetGBufferLightmap();
+                if (gbDesc.lightmapPipeline.IsValid()) gbDesc.lightmapTarget = ctx.lightmapRes;
+                else ctx.lightmapMode = 0;
+            }
             gbDesc.albedoTarget         = ctx.albedoRes;
             gbDesc.normalTarget         = ctx.normalRes;
             gbDesc.positionTarget       = ctx.positionRes;

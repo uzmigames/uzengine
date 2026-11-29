@@ -52,6 +52,7 @@ static DXGI_FORMAT ToDxgiFormat(RHIFormat format) {
         case RHIFormat::BC5Unorm:       return DXGI_FORMAT_BC5_UNORM;
         case RHIFormat::BC7Unorm:       return DXGI_FORMAT_BC7_UNORM;
         case RHIFormat::BC7Srgb:        return DXGI_FORMAT_BC7_UNORM_SRGB;
+        case RHIFormat::BC6HUf16:       return DXGI_FORMAT_BC6H_UF16;
         default:                        return DXGI_FORMAT_UNKNOWN;
     }
 }

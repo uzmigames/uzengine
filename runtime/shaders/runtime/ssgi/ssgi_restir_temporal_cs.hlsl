@@ -34,12 +34,17 @@ void main(uint3 id : SV_DispatchThreadID) {
     // w = p_hat W (MIS 1 when nothing is reused), so the finalize returns W unchanged.
     r.weightSum = selectedTarget * r.W;
     uint2 previousPixel;
+    bool moving;
     if ((g_flags & UZ_SSGI_RESTIR_HISTORY_VALID) != 0u && candidates > 0u
         && !SsgiRestirInChangedRegion(surface.position)
-        && SsgiRestirReproject(surface.position, size, fullSize, previousPixel)) {
+        && SsgiRestirReproject(surface.position, id.xy, size, fullSize, previousPixel, moving)) {
         SSGIReservoir old = previous[previousPixel.y * size.x + previousPixel.x];
         SsgiRestirSurface source = SsgiRestirSource(old);
-        if (old.M > 0u && SsgiRestirCompatible(surface, source, 0.001)) {
+        // GI-05 (r.SSGI.TemporalVelocity): a surface that moved since the last frame is gated at 2% of
+        // the camera distance, the gather's SurfaceMovingPlaneTolerance - its stored source surface is
+        // where the point WAS. Reuse stays unbiased at any gate (the direction is replayed from HERE
+        // with targets at both domains); the gate only keeps the reuse worth its trace.
+        if (old.M > 0u && SsgiRestirCompatible(surface, source, moving ? 0.02 : 0.001)) {
             SdfReflectionScene scene = BuildSurfaceScene();
             uint oldM = min(old.M, max(g_maxHistory, 1u));
             float currentHere = selectedTarget;

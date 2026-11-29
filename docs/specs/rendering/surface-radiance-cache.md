@@ -440,6 +440,12 @@ Acceptance:
   stage-1 capture (`max_code_delta 0`).
 - B4 Cost: `RT_Reflections` <= stage 1 + 0.3 ms at K = 4 on Sponza.
 
+GI-01 / GI-10 (2026-11-26, `gi-local-light-coverage.md`): the record is also published WITHOUT the
+table under `r.GI.LocalLights`, so the light list reaches every GI writer - the SDF consumers included,
+with field shadow traces - without the cache; the K-strongest rule of stage 2 became a K-reservoir
+selection (unbiased for every K, exact with at most K relevant lights; `r.GI.LocalLights.TopK` keeps the
+truncation for A/B), and the list is ranked and capped (`r.GI.LocalLights.MaxLights`).
+
 ### Stage 3 - the SDF consumers and the probes read exact-material radiance
 
 Scope: the feed trace, the `ShadeSdfReflectionHit` hook (snap + `SdfLodBias`), the radiance-cache

@@ -525,7 +525,7 @@ static int SceneIsCloudsEnabled(lua_State* L) {
 
 /// uz.scene.set_clouds_view_sample_count_scale(entity, scale)
 ///
-/// Sets the multiplier for primary ray-march samples during main view rendering. Default: 0.5.
+/// Sets the multiplier for primary ray-march samples during main view rendering. Default: 1.0.
 static int SceneSetCloudsViewSampleCountScale(lua_State* L) {
     World* world = GetWorld(L);
     if (!world) { UZ_LOG(Scripting, Warning, "uz.scene.set_clouds_view_sample_count_scale: World not set"); return 0; }
@@ -554,7 +554,7 @@ static int SceneGetCloudsViewSampleCountScale(lua_State* L) {
 
 /// uz.scene.set_clouds_reflection_view_sample_count_scale(entity, scale)
 ///
-/// Sets the multiplier for sample count when tracing clouds in reflections. Default: 0.1.
+/// Sets the multiplier for sample count when tracing clouds in reflections. Default: 1.0.
 static int SceneSetCloudsReflectionViewSampleCountScale(lua_State* L) {
     World* world = GetWorld(L);
     if (!world) { UZ_LOG(Scripting, Warning, "uz.scene.set_clouds_reflection_view_sample_count_scale: World not set"); return 0; }
@@ -583,7 +583,7 @@ static int SceneGetCloudsReflectionViewSampleCountScale(lua_State* L) {
 
 /// uz.scene.set_clouds_shadow_view_sample_count_scale(entity, scale)
 ///
-/// Sets the multiplier for sample count when tracing cloud shadows. Default: 0.5.
+/// Sets the multiplier for sample count when tracing cloud shadows. Default: 1.0.
 static int SceneSetCloudsShadowViewSampleCountScale(lua_State* L) {
     World* world = GetWorld(L);
     if (!world) { UZ_LOG(Scripting, Warning, "uz.scene.set_clouds_shadow_view_sample_count_scale: World not set"); return 0; }
@@ -612,7 +612,7 @@ static int SceneGetCloudsShadowViewSampleCountScale(lua_State* L) {
 
 /// uz.scene.set_clouds_shadow_reflection_view_sample_count_scale(entity, scale)
 ///
-/// Sets the multiplier for sample count when tracing cloud shadow reflections. Default: 0.1.
+/// Sets the multiplier for sample count when tracing cloud shadow reflections. Default: 1.0.
 static int SceneSetCloudsShadowReflectionViewSampleCountScale(lua_State* L) {
     World* world = GetWorld(L);
     if (!world) { UZ_LOG(Scripting, Warning, "uz.scene.set_clouds_shadow_reflection_view_sample_count_scale: World not set"); return 0; }
@@ -641,7 +641,7 @@ static int SceneGetCloudsShadowReflectionViewSampleCountScale(lua_State* L) {
 
 /// uz.scene.set_clouds_shadow_tracing_distance(entity, km)
 ///
-/// Sets the maximum distance for shadow ray tracing in kilometers. Default: 10.0 km.
+/// Sets the maximum distance for shadow ray tracing in kilometers. Default: 15.0 km.
 static int SceneSetCloudsShadowTracingDistance(lua_State* L) {
     World* world = GetWorld(L);
     if (!world) { UZ_LOG(Scripting, Warning, "uz.scene.set_clouds_shadow_tracing_distance: World not set"); return 0; }
@@ -670,7 +670,7 @@ static int SceneGetCloudsShadowTracingDistance(lua_State* L) {
 
 /// uz.scene.set_clouds_stop_tracing_transmittance_threshold(entity, threshold)
 ///
-/// Sets the transmittance threshold below which ray tracing stops. Default: 0.01.
+/// Sets the transmittance threshold below which ray tracing stops. Default: 0.005.
 static int SceneSetCloudsStopTracingTransmittanceThreshold(lua_State* L) {
     World* world = GetWorld(L);
     if (!world) { UZ_LOG(Scripting, Warning, "uz.scene.set_clouds_stop_tracing_transmittance_threshold: World not set"); return 0; }
@@ -732,7 +732,7 @@ static int SceneGetCloudsAerialPerspectiveRayleighScatteringStartDistance(lua_St
 
 /// uz.scene.set_clouds_aerial_perspective_rayleigh_scattering_fade_distance(entity, km)
 ///
-/// Sets the distance over which Rayleigh scattering fades in on clouds in km. Default: 10.0 km.
+/// Sets the distance over which Rayleigh scattering fades in on clouds in km. Default: 0.0 km.
 static int SceneSetCloudsAerialPerspectiveRayleighScatteringFadeDistance(lua_State* L) {
     World* world = GetWorld(L);
     if (!world) { UZ_LOG(Scripting, Warning, "uz.scene.set_clouds_aerial_perspective_rayleigh_scattering_fade_distance: World not set"); return 0; }
@@ -790,7 +790,7 @@ static int SceneGetCloudsAerialPerspectiveMieScatteringStartDistance(lua_State* 
 
 /// uz.scene.set_clouds_aerial_perspective_mie_scattering_fade_distance(entity, km)
 ///
-/// Sets the distance over which Mie scattering fades in on clouds in km. Default: 10.0 km.
+/// Sets the distance over which Mie scattering fades in on clouds in km. Default: 0.0 km.
 static int SceneSetCloudsAerialPerspectiveMieScatteringFadeDistance(lua_State* L) {
     World* world = GetWorld(L);
     if (!world) { UZ_LOG(Scripting, Warning, "uz.scene.set_clouds_aerial_perspective_mie_scattering_fade_distance: World not set"); return 0; }
@@ -823,7 +823,7 @@ static int SceneGetCloudsAerialPerspectiveMieScatteringFadeDistance(lua_State* L
 
 /// uz.scene.set_clouds_sky_light_cloud_bottom_occlusion(entity, occlusion)
 ///
-/// Sets the occlusion factor at the bottom of the cloud layer [0,1]. Default: 0.2.
+/// Sets the occlusion factor at the bottom of the cloud layer [0,1]. Default: 0.5.
 static int SceneSetCloudsSkyLightCloudBottomOcclusion(lua_State* L) {
     World* world = GetWorld(L);
     if (!world) { UZ_LOG(Scripting, Warning, "uz.scene.set_clouds_sky_light_cloud_bottom_occlusion: World not set"); return 0; }
@@ -946,6 +946,40 @@ static int SceneGetCloudsTracingStartDistanceFromCamera(lua_State* L) {
 // Registration
 // ─────────────────────────────────────────────────────────────────────────────
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Lua C functions — atmospheric light transmittance
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// uz.scene.set_clouds_use_per_sample_atmospheric_light_transmittance(entity, enabled)
+///
+/// Sets VolumetricCloudsComponent::usePerSampleAtmosphericLightTransmittance: true samples the sky
+/// transmittance LUT toward the sun at every ray-march step, false once per view ray at the layer entry.
+static int SceneSetCloudsUsePerSampleAtmosphericLightTransmittance(lua_State* L) {
+    World* world = GetWorld(L);
+    if (!world) { UZ_LOG(Scripting, Warning, "uz.scene.set_clouds_use_per_sample_atmospheric_light_transmittance: World not set"); return 0; }
+    const Entity entity = CheckEntity(L, 1, "set_clouds_use_per_sample_atmospheric_light_transmittance");
+    if (!entity.IsValid() || !world->IsValid(entity)) return 0;
+    if (!world->HasComponent<VolumetricCloudsComponent>(entity)) {
+        UZ_LOG(Scripting, Warning, "uz.scene.set_clouds_use_per_sample_atmospheric_light_transmittance: entity {} has no VolumetricCloudsComponent", entity.id);
+        return 0;
+    }
+    world->GetComponent<VolumetricCloudsComponent>(entity).usePerSampleAtmosphericLightTransmittance =
+        lua_toboolean(L, 2) != 0;
+    return 0;
+}
+
+/// uz.scene.get_clouds_use_per_sample_atmospheric_light_transmittance(entity) -> boolean | nil
+static int SceneGetCloudsUsePerSampleAtmosphericLightTransmittance(lua_State* L) {
+    World* world = GetWorld(L);
+    if (!world) { lua_pushnil(L); return 1; }
+    const Entity entity = CheckEntity(L, 1, "get_clouds_use_per_sample_atmospheric_light_transmittance");
+    if (!entity.IsValid() || !world->IsValid(entity)) { lua_pushnil(L); return 1; }
+    if (!world->HasComponent<VolumetricCloudsComponent>(entity)) { lua_pushnil(L); return 1; }
+    lua_pushboolean(L, world->GetComponent<VolumetricCloudsComponent>(entity)
+        .usePerSampleAtmosphericLightTransmittance ? 1 : 0);
+    return 1;
+}
+
 void LuaRegisterCloudsAPI(lua_State* L) {
     lua_getglobal(L, "uz");
     if (!lua_istable(L, -1)) {
@@ -1030,6 +1064,10 @@ void LuaRegisterCloudsAPI(lua_State* L) {
     lua_pushcfunction(L, SceneGetCloudsTracingStartMaxDistance);                               lua_setfield(L, -2, "get_clouds_tracing_start_max_distance");
     lua_pushcfunction(L, SceneSetCloudsTracingStartDistanceFromCamera);                        lua_setfield(L, -2, "set_clouds_tracing_start_distance_from_camera");
     lua_pushcfunction(L, SceneGetCloudsTracingStartDistanceFromCamera);                        lua_setfield(L, -2, "get_clouds_tracing_start_distance_from_camera");
+
+    // Atmospheric light transmittance
+    lua_pushcfunction(L, SceneSetCloudsUsePerSampleAtmosphericLightTransmittance);             lua_setfield(L, -2, "set_clouds_use_per_sample_atmospheric_light_transmittance");
+    lua_pushcfunction(L, SceneGetCloudsUsePerSampleAtmosphericLightTransmittance);             lua_setfield(L, -2, "get_clouds_use_per_sample_atmospheric_light_transmittance");
 
     lua_pop(L, 2);
 

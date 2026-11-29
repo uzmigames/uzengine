@@ -77,32 +77,46 @@ SamplerState pointSampler : register(s0);
 
 /// @ref McGuire & Mara 2014 — linear screen-space ray march
 /// Returns: xy = hit UV, z = hit depth, w = 1 if hit (0 if miss)
+///
+/// GI-19: the ray's depth at every sample is the perspective-correct interpolation of its clip-space
+/// end points - clip space is linear in the ray parameter, so z/w (device depth) is linear along the
+/// projected segment - and a hit is the ray passing BEHIND the depth buffer's surface by less than
+/// r.SSGI.Thickness (cm). Before this the march compared the surface against a made-up ramp,
+/// `lerp(d, d + 5000 * t, t)` with t the step fraction, independent of the ray's direction, so its
+/// hits were a heuristic rather than geometry (and the two world positions it reconstructed per step
+/// went unused). The far end of the segment is `farPlane` cm along the ray, clipped to the near plane
+/// when the ray points at the camera, so the projection stays finite; the 2D march is bounded by
+/// r.SSGI.StepSize x r.SSGI.MaxMarchSteps and by `kMaxRayDist` (UV).
 float4 LinearScreenSpaceMarch(
-    float3 rayOriginVS,
-    float3 rayDirVS,
-    float2 startUV,
-    float  startDepth,
+    float3 rayOriginWS,
+    float3 rayDirWS,
 #ifdef UZ_BINDLESS
     Texture2D<float> depthTex,
 #endif
     uint   width,
     uint   height)
 {
-    // Project ray direction to screen space
-    float3 endVS = rayOriginVS + rayDirVS * 100.0; // large distance
-    float4 endCS = mul(float4(endVS, 1.0), viewProj);
-    float2 endUV = (endCS.xy / endCS.w) * 0.5 + 0.5;
-    endUV.y = 1.0 - endUV.y;
+    const float4 clipStart = mul(float4(rayOriginWS, 1.0), viewProj);
+    float4 clipEnd = mul(float4(rayOriginWS + rayDirWS * farPlane, 1.0), viewProj);
+    if (clipStart.w <= nearPlane) return float4(0, 0, 0, 0);
+    if (clipEnd.w < nearPlane) {
+        // Clip the segment where its view depth reaches the near plane (w is linear in the ray parameter).
+        clipEnd = lerp(clipStart, clipEnd, (nearPlane - clipStart.w) / (clipEnd.w - clipStart.w));
+    }
+    const float2 startUV = (clipStart.xy / clipStart.w) * float2(0.5, -0.5) + 0.5;
+    const float2 endUV   = (clipEnd.xy / clipEnd.w) * float2(0.5, -0.5) + 0.5;
+    const float  startDeviceZ = clipStart.z / clipStart.w;
+    const float  endDeviceZ   = clipEnd.z / clipEnd.w;
 
     float2 rayDir2D = endUV - startUV;
-    float rayLen = length(rayDir2D);
+    const float rayLen = length(rayDir2D);
     if (rayLen < 1e-6) return float4(0, 0, 0, 0);
-
     rayDir2D /= rayLen;
-    float stepLen = kStepSize;
+    const float marchLen = min(rayLen, kMaxRayDist);
 
     for (uint step = 0; step < kMaxSteps; ++step) {
-        float2 sampleUV = startUV + rayDir2D * stepLen * float(step + 1);
+        const float distance2D = min(kStepSize * float(step + 1), marchLen);
+        const float2 sampleUV = startUV + rayDir2D * distance2D;
 
         // Bounds check
         if (any(sampleUV < 0.0) || any(sampleUV > 1.0)) break;
@@ -115,23 +129,20 @@ float4 LinearScreenSpaceMarch(
         float sampleDepth = 0.5; // fallback
 #endif
 
-        if (IsSkyDepth(sampleDepth)) continue;
+        if (!IsSkyDepth(sampleDepth)) {
+            // The ray's own depth at this screen position: device depth is linear along the
+            // projected segment (the fraction of the segment's 2D length walked so far).
+            const float rayDeviceZ = lerp(startDeviceZ, endDeviceZ, distance2D / rayLen);
+            const float linearRayDepth    = LinearizeDepthReversedZ(rayDeviceZ, nearPlane, farPlane);
+            const float linearSampleDepth = LinearizeDepthReversedZ(sampleDepth, nearPlane, farPlane);
 
-        // Reconstruct the ray's expected depth at this UV
-        float3 sampleWorldPos = ReconstructWorldPos(sampleUV, sampleDepth, invViewProj);
-        float3 rayWorldPos    = ReconstructWorldPos(sampleUV, startDepth, invViewProj);
-
-        // Depth comparison: is the surface close to our ray?
-        float linearSampleDepth = LinearizeDepthReversedZ(sampleDepth, nearPlane, farPlane);
-        float linearRayDepth    = LinearizeDepthReversedZ(startDepth, nearPlane, farPlane);
-        float t = float(step + 1) / float(kMaxSteps);
-        float expectedLinearDepth = lerp(linearRayDepth, linearRayDepth + 5000.0 * t, t);
-
-        // Simple front-face intersection test
-        float depthDiff = linearSampleDepth - expectedLinearDepth;
-        if (depthDiff > 0.0 && depthDiff < kThickness * (1.0 + t * 10.0)) {
-            return float4(sampleUV, sampleDepth, 1.0);
+            // Front-face intersection: the ray has passed behind the surface by less than the thickness.
+            const float depthBehind = linearRayDepth - linearSampleDepth;
+            if (depthBehind > 0.0 && depthBehind < kThickness) {
+                return float4(sampleUV, sampleDepth, 1.0);
+            }
         }
+        if (distance2D >= marchLen) break;
     }
 
     return float4(0, 0, 0, 0);
@@ -274,7 +285,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 
         // March in screen space
         float4 hitResult = LinearScreenSpaceMarch(
-            worldPos, worldDir, fullUV, depth,
+            worldPos, worldDir,
 #ifdef UZ_BINDLESS
             depthTex,
 #endif

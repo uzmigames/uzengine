@@ -126,6 +126,9 @@ float4 MarchCloudLayers(float3 origin, float3 direction, uint2 pixel, out float 
     float3 luminance = 0.0f;
     float3 sunDir = normalize(g_sunDir);
     float cosTheta = dot(direction, sunDir);
+    // Sun reaching the layers through the atmosphere, once per ray at the first shell entry (see
+    // cloud_sun_transmittance.hlsli); per sample when g_perSampleTransmittance is set.
+    float3 sunLight = g_sunColor * CloudTransmittanceToSun(origin + direction * first, sunDir);
     // One shared iteration budget, not 256 iterations per layer.
     for (uint iteration = 0; iteration < 256 && t < last; ++iteration) {
         if (transmittance < g_stopTracingTransmittanceThreshold) break;
@@ -174,7 +177,9 @@ float4 MarchCloudLayers(float3 origin, float3 direction, uint2 pixel, out float 
 #endif
         float extinction = density * g_extinction * DENSITY_SCALE;
         float stepTransmittance = exp(-extinction * stepLength);
-        float3 radiance = EvaluateMultiScattering(lightDepth, cosTheta);
+        float3 sampleSunLight = g_perSampleTransmittance != 0
+            ? g_sunColor * CloudTransmittanceToSun(pos, sunDir) : sunLight;
+        float3 radiance = EvaluateMultiScattering(lightDepth, cosTheta, sampleSunLight);
         float3 skyIrradiance = g_ambientColor * (4.0f * PI);
         radiance += skyIrradiance * (1.0f / (4.0f * PI))
             * lerp(g_skyBottomVisibility, 1.0f, height / density) * (g_ambientMultiplier / g_skyBottomVisibility);

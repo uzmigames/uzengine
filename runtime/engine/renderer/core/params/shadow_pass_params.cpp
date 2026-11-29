@@ -5,11 +5,13 @@
 
 #include <cstddef>
 
-// Verify ShadowPerObjectParams scalar section is byte-identical to PerObjectCB.
-static_assert(sizeof(uz::ShadowPerObjectParams) == sizeof(uz::PerObjectCB),
-              "ShadowPerObjectParams must match PerObjectCB size");
+// Shadows use the unchanged 256-byte prefix, without the optional lightmap tail.
+static_assert(sizeof(uz::ShadowPerObjectParams) == offsetof(uz::PerObjectCB, lightmapScaleBias),
+              "ShadowPerObjectParams must match the stock PerObjectCB prefix size");
 static_assert(offsetof(uz::ShadowPerObjectParams, model) == offsetof(uz::PerObjectCB, model),
               "model offset mismatch between ShadowPerObjectParams and PerObjectCB");
+static_assert(offsetof(uz::ShadowPerObjectParams, normalMatrix) == offsetof(uz::PerObjectCB, normalMatrix),
+              "normalMatrix offset mismatch between ShadowPerObjectParams and PerObjectCB");
 
 namespace uz {
 
@@ -54,7 +56,7 @@ const ShaderParameterMetadata& ShadowPerObjectParams::GetMetadata()
     static const ShaderParameterMetadata kMetadata = {
         kMembers,
         sizeof(kMembers) / sizeof(kMembers[0]),
-        256,  // cbSize — matches sizeof(PerObjectCB)
+        256,  // cbSize — stock PerObjectCB prefix
         0,    // textureCount (depth-only, no textures)
         0,    // samplerCount
         0,    // uavCount

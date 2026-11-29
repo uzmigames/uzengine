@@ -171,6 +171,9 @@ class PixelDebugSystem;
 class RTManager;
 class RTUVTestPass;
 class PipelinePathTracerPass;
+class LightmapBaker;
+struct LightmapBakeRequest;
+enum class LightmapBakeState : uint8_t;
 class MaterialPipeline;
 class MaterialManager;
 struct ParticleEmitter;
@@ -449,6 +452,15 @@ public:
     ///
     /// Output format: `SCREENSHOT_BASE64:<base64-encoded-png-data>\n`
     void RequestScreenshotBase64();
+
+    /// Starts the offline lightmap bake (`--bake-lightmaps`, phase2_baked-lightmap-gi Phase D).
+    /// Needs `r.RayTracing=1` (the DXR TLAS) and a loaded scene whose static meshes carry UV1.
+    /// The bake runs over the following frames inside the render graph; poll
+    /// `GetLightmapBakeState()` for `Done` / `Failed` and read `GetLightmapBakeSummary()`.
+    void RequestLightmapBake(const LightmapBakeRequest& request);
+    [[nodiscard]] LightmapBakeState GetLightmapBakeState() const;
+    [[nodiscard]] std::string GetLightmapBakeSummary() const;
+    [[nodiscard]] double GetLightmapBakeSeconds() const;
 
     /// Returns the current debug view mode.
     [[nodiscard]] DebugViewMode GetDebugViewMode() const { return m_debugViewMode; }

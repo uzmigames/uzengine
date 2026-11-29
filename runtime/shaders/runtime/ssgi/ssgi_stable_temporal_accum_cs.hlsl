@@ -18,6 +18,7 @@ cbuffer RootConstants : register(b0) {
     uint g_historyGeometrySrv;
     uint g_geometryUav;
     uint g_historyValid;
+    uint g_temporalFlags;      ///< UZ_SSGI_TEMPORAL_* bits (the 16th DWORD; GI-05)
 };
 cbuffer HistoryCB : register(b2) {
     row_major float4x4 previousViewProj;
@@ -29,6 +30,18 @@ cbuffer HistoryCB : register(b2) {
 #define g_stableTemporal _regionPad.x // 0 legacy, 1 stationary, 2 camera/light motion
 #define g_momentsSrv _regionPad.y
 #define g_momentsUav _regionPad.z
+
+/// `g_temporalFlags`: r.SSGI.TemporalVelocity (GI-05) reprojects the history through the GBuffer
+/// velocity (camera AND object motion) instead of the previous view-projection alone, which only knows
+/// where this WORLD point was and so hands a moved object the history of whatever stood there.
+/// Mirrors ssgi_temporal_accum_cs.hlsl.
+#define UZ_SSGI_TEMPORAL_VELOCITY 1u
+/// @constants A surface that moved relative to the world keeps at most 4 frames of history (alpha >= 1/4):
+/// its lighting changes as it moves, and a long history there is a trail. nrd_reproject_cs.hlsl caps
+/// its diffuse history at 2 under motion; 4 keeps more of the 8-ray gather's noise down. The history
+/// clamp tightens to 0.5 sigma there, NRD's moving value (3 at rest).
+static const float kSsgiMovingHistoryCap = 4.0;
+static const float kSsgiMovingClampGamma = 0.5;
 
 /// True inside one of the change boxes: the history there was accumulated against a field that
 /// no longer exists, so it is rejected (UZ_GATHER_FIELD_CHANGED).
@@ -54,21 +67,37 @@ bool InChangedRegion(float3 p) {
 /// and normalised. Returns the rejection code; the outputs are meaningful only when it is
 /// `UZ_GATHER_ACCEPTED`, and on every other path the caller keeps the current sample, exactly as
 /// before this returned a code instead of falling out of `main`.
-uint ReprojectGatherHistory(float3 position, float3 normal, uint2 size, uint2 fullSize,
+/// `moving` (r.SSGI.TemporalVelocity only): the velocity names a previous pixel more than one full
+/// pixel away from the static reprojection, i.e. the surface itself moved; the taps then take the
+/// 2% receiver-plane tolerance (SurfaceMovingPlaneTolerance: the stored geometry is where the point
+/// WAS) and the caller caps the history.
+uint ReprojectGatherHistory(float3 position, float3 normal, int2 fullPixel, uint2 size, uint2 fullSize,
                             Texture2D<float4> historyGeometry, Texture2D<float4> historyTex,
                             Texture2D<float> historyAOTex,
                             out float3 historyColor, out float historyAOValue,
-                            out float historyCount, out float weightSum, out float4 historyMoments) {
+                            out float historyCount, out float weightSum, out float4 historyMoments,
+                            out bool moving) {
     historyMoments = 0.0;
     historyColor = 0.0;
     historyAOValue = 0.0;
     historyCount = 0.0;
     weightSum = 0.0;
+    moving = false;
     if (g_historyValid == 0) return UZ_GATHER_HISTORY_INVALID;
     float4 previousClip = mul(float4(position,1.0), previousViewProj);
     if (previousClip.w <= 0.0) return UZ_GATHER_BEHIND_CAMERA;
     float2 previousUV = previousClip.xy / previousClip.w * float2(0.5,-0.5) + 0.5;
+    if ((g_temporalFlags & UZ_SSGI_TEMPORAL_VELOCITY) != 0u) {
+        // The GBuffer velocity: RG16F, full-resolution pixels of motion since the last frame, so the
+        // previous position is `pixel - velocity` (taa_resolve_cs / nrd_reproject_cs convention).
+        Texture2D<float2> velocityTex = ResourceDescriptorHeap[g_velocitySrvIndex];
+        const float2 motion = velocityTex.Load(int3(fullPixel,0));
+        const float2 velocityUV = (float2(fullPixel) + 0.5 - motion) / float2(fullSize);
+        moving = length((velocityUV - previousUV) * float2(fullSize)) > 1.0;
+        previousUV = velocityUV;
+    }
     if (any(previousUV < 0.0) || any(previousUV >= 1.0)) return UZ_GATHER_OFFSCREEN;
+    const float planeTolerance = moving ? SurfaceMovingPlaneTolerance(position) : SurfacePlaneTolerance(position);
     float2 previousPixel = (previousUV * float2(fullSize) - 0.5) * 0.5;
     int2 base = int2(floor(previousPixel));
     float2 fraction = frac(previousPixel);
@@ -80,7 +109,7 @@ uint ReprojectGatherHistory(float3 position, float3 normal, uint2 size, uint2 fu
         float4 geometry = historyGeometry.Load(int3(hp,0));
         if (geometry.w < 0.0) continue;
         float3 previousNormal = UnpackSurfaceNormal(geometry.w);
-        if (!SurfaceCompatible(position,normal,geometry.xyz,previousNormal)) continue;
+        if (!SurfaceCompatibleTolerance(position,normal,geometry.xyz,previousNormal,planeTolerance)) continue;
         float weight = (x == 0 ? 1.0-fraction.x : fraction.x) * (y == 0 ? 1.0-fraction.y : fraction.y);
         float4 history = historyTex.Load(int3(hp,0));
         weight = SsgiAvailableWeight(weight,history.a,RejectUnavailableGatherSamples());
@@ -99,6 +128,40 @@ uint ReprojectGatherHistory(float3 position, float3 normal, uint2 size, uint2 fu
     historyCount = countSum / weightSum;
     historyMoments /= weightSum;
     return UZ_GATHER_ACCEPTED;
+}
+
+/// r.SSGI.TemporalClampGamma (GI-05): the accepted history clamped, per channel, to mean +- gamma sigma
+/// of the current frame's 3x3 receiver-plane neighbourhood (the denoised half-resolution input) -
+/// the clamp nrd_reproject_cs.hlsl applies to NRD's history (k = 3 at rest, 0.5 under motion) and the
+/// TAA resolve's variance box. A lighting change the plane/normal gate cannot see - a moving light,
+/// flicker, time of day - then enters at the neighbourhood's rate instead of trailing for 1/alpha
+/// frames; a converged history inside the neighbourhood's spread passes through unchanged. Needs at
+/// least two compatible taps: the centre alone has no spread, and a clamp to it would erase the history.
+/// Mirrors ssgi_temporal_accum_cs.hlsl.
+float3 ClampGatherHistory(float3 history, float gamma, int2 pixel, uint2 size, uint2 fullSize,
+                          float3 position, float3 normal, Texture2D<float4> currentTex,
+                          Texture2D<float> depthTex, Texture2D<float4> normalTex) {
+    float3 mean = 0.0, square = 0.0;
+    float taps = 0.0;
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+        int2 np = pixel + int2(x,y);
+        if (any(np < 0) || any(np >= int2(size))) continue;
+        int2 nfull = SurfacePixel(np, fullSize);
+        float nDepth = depthTex.Load(int3(nfull,0));
+        if (IsSkyDepth(nDepth)) continue;
+        float3 nPosition = SurfacePosition(nfull, nDepth, fullSize);
+        float3 nNormal = OctDecode(normalTex.Load(int3(nfull,0)).rg);
+        if (!SurfaceCompatible(position, normal, nPosition, nNormal)) continue;
+        float4 sample = currentTex.Load(int3(np,0));
+        if (RejectUnavailableGatherSamples() && sample.a <= 0.0) continue;
+        mean += sample.rgb;
+        square += sample.rgb * sample.rgb;
+        taps += 1.0;
+    }
+    if (taps < 2.0) return history;
+    mean /= taps;
+    float3 sigma = sqrt(max(square / taps - mean * mean, 0.0));
+    return clamp(history, mean - gamma * sigma, mean + gamma * sigma);
 }
 
 /// Region dump (diagnostics): the accumulator's stage records, see common/region_dump.hlsli.
@@ -165,22 +228,26 @@ void main(uint3 id : SV_DispatchThreadID) {
     float ao = currentAO.Load(int3(pixel,0));
 
     float temporalAlpha = asfloat(g_temporalAlphaBits);
+    float clampGamma = asfloat(g_varianceClipGammaBits);   // r.SSGI.TemporalClampGamma, 0 = off (GI-05)
     float3 historyColor = 0.0;
     float historyAOValue = 0.0, historyCount = 0.0, weightSum = 0.0;
     float4 historyMoments = 0.0;
+    bool moving = false;
     uint reject = UZ_GATHER_SKY_DEPTH;
+    float3 position = 0.0, normal = 0.0;
 
     outputGeometry[pixel] = float4(0,0,0,-1);
     if (!IsSkyDepth(depth)) {
-        float3 position = SurfacePosition(fullPixel, depth, fullSize);
-        float3 normal = OctDecode(normalTex.Load(int3(fullPixel,0)).rg);
+        position = SurfacePosition(fullPixel, depth, fullSize);
+        normal = OctDecode(normalTex.Load(int3(fullPixel,0)).rg);
         outputGeometry[pixel] = float4(position, PackSurfaceNormal(normal));
         if (InChangedRegion(position)) {
             reject = UZ_GATHER_FIELD_CHANGED;
         } else {
-            reject = ReprojectGatherHistory(position, normal, size, fullSize,
+            reject = ReprojectGatherHistory(position, normal, fullPixel, size, fullSize,
                                             historyGeometry, historyTex, historyAO,
-                                            historyColor, historyAOValue, historyCount, weightSum, historyMoments);
+                                            historyColor, historyAOValue, historyCount, weightSum, historyMoments,
+                                            moving);
         }
     }
 
@@ -191,6 +258,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (reject == UZ_GATHER_ACCEPTED) {
         count = min(historyCount + (currentAvailable ? 1.0 : 0.0), 64.0);
         alpha = currentAvailable ? max(1.0/count, temporalAlpha) : 0.0;
+        if (clampGamma > 0.0) {
+            historyColor = ClampGatherHistory(historyColor, moving ? min(clampGamma, kSsgiMovingClampGamma) : clampGamma,
+                                              pixel, size, fullSize, position, normal, currentTex, depthTex, normalTex);
+        }
         if (g_stableTemporal != 0u) {
             moments = historyMoments;
             if (currentAvailable) {
@@ -208,6 +279,13 @@ void main(uint3 id : SV_DispatchThreadID) {
             } else {
                 count = moments.w;
             }
+        }
+        if (moving && currentAvailable) {
+            // r.SSGI.TemporalVelocity: the moved surface's history cap, after the stable count so it
+            // bounds both modes; the stored moments count follows it.
+            count = min(count, kSsgiMovingHistoryCap);
+            alpha = max(alpha, 1.0 / kSsgiMovingHistoryCap);
+            if (g_stableTemporal != 0u) moments.w = count;
         }
         result = lerp(historyColor, current, alpha);
         resultAO = lerp(historyAOValue, ao, alpha);

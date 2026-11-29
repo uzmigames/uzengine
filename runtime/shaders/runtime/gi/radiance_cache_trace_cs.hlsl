@@ -261,6 +261,7 @@ void UnpackL2(float4 packed[7], out float shR[9], out float shG[9], out float sh
 #include "gdf_surface.hlsli"
 #include "rc_probe_guard.hlsli"
 #include "surface_cache.hlsli"      // Phase D stage 3: SurfaceCacheQuerySdf at a hit
+#include "surface_cache_light_select.hlsli"   // GI-01: the frame's local lights at a hit (no ray-query code)
 
 // ─── Phase D stage 3: the raw (unexpanded) distance at a hit ──────────────────────────
 //
@@ -335,6 +336,42 @@ float TraceGDF(float3 origin, float3 dir, float maxT, out float endT) {
 float TraceGDF(float3 origin, float3 dir, float maxT) {
     float unusedEndT;
     return TraceGDF(origin, dir, maxT, unusedEndT);
+}
+
+// ─── GI-01: the frame's local lights at a hit (r.GI.LocalLights) ─────────────────────────────
+//
+// The unshadowed-over-pi irradiance of the local lights the hit traces, summed with their selection
+// weights (surface_cache_light_select.hlsli: every relevant light when at most K are relevant, K
+// weighted reservoirs otherwise; K = the record's `sdfLocalLights`). Each kept light gets one field
+// shadow trace from `origin` (the hit lifted by 2 x kSurfaceEpsilon, the sun's shadow origin) that
+// stops kSurfaceCacheSdfShadowClearance short of the light; a trace that hits or exhausts its budget
+// shadows the light, as the sun's does. Multiply by the albedo for the Lambert radiance. Zero without
+// a light list or with K = 0 (the record bound by the cache alone carries K = 0).
+float3 RadianceCacheLocalLightIrradianceOverPi(SurfaceCacheParams cache, float3 origin, float3 n, float3 hitPosition) {
+    if (cache.lightsSrv == kSurfaceCacheSentinel || cache.lightCount == 0u || cache.sdfLocalLights == 0u) return 0.0;
+    StructuredBuffer<SurfaceCacheLight> lights = ResourceDescriptorHeap[cache.lightsSrv];
+    const uint   k          = min(cache.sdfLocalLights, kSurfaceCacheMaxLocalLights);
+    const uint   count      = min(cache.lightCount, kSurfaceCacheMaxLights);
+    const uint   seed       = SurfaceCacheLightSeed(hitPosition);
+    const float2 areaSample = SurfaceCacheLightAreaSample(seed);
+    const SurfaceCacheLightSelection sel = SurfaceCacheSelectLights(lights, count, k,
+                                                                    (cache.flags & kSurfaceCacheFlagLightsTopK) != 0u,
+                                                                    origin, n, seed);
+    float3 sum = 0.0;
+    [loop]
+    for (uint s = 0u; s < sel.kept; ++s) {
+        uint  lightIndex;
+        float weight;
+        SurfaceCacheSelectedLight(sel, s, lightIndex, weight);
+        if (!(weight > 0.0)) continue;                   // merged into an earlier slot: traced there
+        const SurfaceCacheLight l = lights[lightIndex];
+        const float3 toTarget = SurfaceCacheLightShadowTarget(l, areaSample) - origin;
+        const float  dist     = length(toTarget);
+        if (dist <= kSurfaceCacheSdfShadowClearance + kMinStep) continue;
+        if (TraceGDF(origin, toTarget / dist, dist - kSurfaceCacheSdfShadowClearance) != -1.0) continue;   // a hit or an exhausted march: shadowed
+        sum += SurfaceCacheLightIrradianceOverPi(l, origin, n) * weight;
+    }
+    return sum;
 }
 
 // ─── Candidate classification (followup-01, g_classification = 1) ────────
@@ -750,7 +787,12 @@ void main(uint3 DTid : SV_DispatchThreadID) {
                 float visibility = 0.0;
                 if (NdL > 0.0 && dot(N, -dir) > 0.0) {
                     float3 shadowOrigin = hitPosition + N * (2.0 * kSurfaceEpsilon);
-                    visibility = TraceGDF(shadowOrigin, L, maxTraceDistance) == -1.0 ? 1.0 : 0.0;
+                    // GI-04: the sun shadow march runs to the edge of the field, not to the grid
+                    // diameter that let every occluder beyond it sun-light the hit. Outside every
+                    // cascade SampleGdfDistance returns 1e9, so the march escapes (-1) on the first
+                    // step after it leaves the coarsest clipmap whatever bound >= that step is used;
+                    // the TLAS writers' kDirectionalShadowRayTMax (1e7 cm) is that bound here too.
+                    visibility = TraceGDF(shadowOrigin, L, kDirectionalShadowRayTMax) == -1.0 ? 1.0 : 0.0;
                 }
                 float3 sunRad = float3(lightColorR, lightColorG, lightColorB)
                               * lightIntensity * NdL * visibility;
@@ -764,6 +806,17 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 #else
                 float3 indirect = SamplePreviousDiffuse(hitPosition + N * (2.0 * kSurfaceEpsilon), N);
 #endif
+                // GI-01: the frame's local lights at the hit (r.GI.LocalLights) wherever the sun is shaded
+                // inline (a cache miss, DirectMode 1); a readable cell under DirectMode 0 took the branch
+                // above with the TLAS writers' local lights in its sun layer. Zero when the record is unbound
+                // or bound by the cache alone (`sdfLocalLights` 0), and added last below so `x + 0` leaves
+                // the stage-3 expressions bit for bit. It belongs to the direct layer: `pathStats.y` and
+                // DirectMode 1's inline sun carry it with the sun.
+                float3 localLambert = 0.0;
+                if (cache.sdfLocalLights > 0u && dot(N, -dir) > 0.0) {
+                    localLambert = albedo * RadianceCacheLocalLightIrradianceOverPi(cache, hitPosition + N * (2.0 * kSurfaceEpsilon),
+                                                                                    N, hitPosition);
+                }
 #if UZ_GI_HIT_SPECULAR
                 // r.GI.FinalGather.HitSpecular (doc 06 sections 4, 5.4, 7): the same term the gather adds at
                 // its hits, so cache and gather agree - the sun Lambert weighted by the LUT's (1 - E_spec)
@@ -775,7 +828,8 @@ void main(uint3 DTid : SV_DispatchThreadID) {
                                                                  kGiHitSpecularF0, g_hitSpecularLutSrv, linearClamp);
                 const float3 sunShaded = sunLambert * hs.diffuseWeight
                                        + float3(lightColorR, lightColorG, lightColorB) * lightIntensity
-                                       * (visibility * hs.specularCos);
+                                       * (visibility * hs.specularCos)
+                                       + localLambert * hs.diffuseWeight;   // the local lights' Lambert under the same LUT weight; the lobe stays the sun's
                 radiance = dot(N, -dir) > 0.0 ? sunShaded + albedo * indirect : 0.0;
                 if (dot(N, -dir) > 0.0) {
                     pathStats.y += dot(sunShaded,         float3(0.2126, 0.7152, 0.0722));
@@ -785,14 +839,14 @@ void main(uint3 DTid : SV_DispatchThreadID) {
                 // DirectMode 1: the inline sun with the cell's `other` layer.
                 if (cellRead) radiance = sunShaded + cellOther;
 #else
-                radiance = dot(N, -dir) > 0.0 ? albedo * (sunRad / kPI + indirect) : 0.0;
+                radiance = dot(N, -dir) > 0.0 ? albedo * (sunRad / kPI + indirect) + localLambert : 0.0;
                 if (dot(N, -dir) > 0.0) {
-                    pathStats.y += dot(albedo * (sunRad / kPI), float3(0.2126, 0.7152, 0.0722));
-                    pathStats.z += dot(albedo * indirect,       float3(0.2126, 0.7152, 0.0722));
+                    pathStats.y += dot(albedo * (sunRad / kPI) + localLambert, float3(0.2126, 0.7152, 0.0722));
+                    pathStats.z += dot(albedo * indirect,                     float3(0.2126, 0.7152, 0.0722));
                 }
                 pathStats.w += 1.0;
-                // DirectMode 1: the inline sun with the cell's `other` layer.
-                if (cellRead) radiance = albedo * (sunRad / kPI) + cellOther;
+                // DirectMode 1: the inline sun (and local lights) with the cell's `other` layer.
+                if (cellRead) radiance = albedo * (sunRad / kPI) + localLambert + cellOther;
 #endif
             }
         }

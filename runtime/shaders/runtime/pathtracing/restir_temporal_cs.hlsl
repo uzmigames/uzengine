@@ -27,23 +27,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         // point-to-plane separation, not hit depth.
         StructuredBuffer<RestirCameraHistory> cameras = ResourceDescriptorHeap[restirHistory - 1u];
         RestirCameraHistory camera = cameras[0];
-        int2 historyPixel = int2(id.xy);
-        bool found = true;
-        if (camera.cameraMoved != 0u) {
-            float4 clip = surface.position.x * camera.viewProjRow0 + surface.position.y * camera.viewProjRow1
-                        + surface.position.z * camera.viewProjRow2 + camera.viewProjRow3;
-            found = clip.w > 0.0;
-            if (found) {
-                float2 ndc = clip.xy / clip.w;
-                // Inverse of the raygen mapping: uv = (pixel + 0.5 + jitter) / size,
-                // ndc = (2 uv.x - 1, 1 - 2 uv.y).
-                float2 uv = float2(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);
-                historyPixel = int2(floor(uv * float2(restirWidth, restirHeight)));
-                found = all(historyPixel >= 0) && historyPixel.x < int(restirWidth)
-                     && historyPixel.y < int(restirHeight);
-            }
-        }
-        if (found) {
+        int2 historyPixel;
+        if (RestirHistoryPixel(camera, surface.position, int2(id.xy), restirWidth, restirHeight, historyPixel)) {
             Reservoir old = previous[uint(historyPixel.y) * restirWidth + uint(historyPixel.x)];
             float tolerance = max(0.01, length(surface.position - cameraPos.xyz) * 1e-4);
             if (old.M > 0u && dot(old.surfaceNormal, surface.normal) >= 0.9

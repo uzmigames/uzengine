@@ -9,8 +9,24 @@
 
 #include <cstring>
 #include <vector>
+#include "../../fixtures/lightmap_constant.h"
 
 using namespace uz;
+
+TEST(UzTextureFormat, ConstantLightmapRGBA16FHandAuthoredFixture) {
+    const std::vector<uint8_t> blob(std::begin(kConstantLightmap), std::end(kConstantLightmap));
+    const auto result = ReadUzTexture(blob);
+    ASSERT_TRUE(result.success) << result.error;
+    EXPECT_EQ(result.file.header.format, static_cast<uint32_t>(TextureFormat::Uncompressed_RGBA16F));
+    EXPECT_EQ(result.file.header.flags, 0u);
+    EXPECT_EQ(TextureFormatToRHI(TextureFormat::Uncompressed_RGBA16F, true), RHIFormat::RGBA16Float);
+    ASSERT_EQ(result.file.mipData.size(), 1u);
+    ASSERT_EQ(result.file.mipData[0].size(), 32u);
+    const uint16_t pixel[4] = {0x3400, 0x3800, 0x3c00, 0x3c00};
+    for (size_t i = 0; i < 4; ++i)
+        EXPECT_EQ(std::memcmp(result.file.mipData[0].data() + i * sizeof(pixel), pixel, sizeof(pixel)), 0);
+    EXPECT_EQ(WriteUzTexture(result.file.header, result.file.mipData), blob);
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -62,6 +78,55 @@ TEST(UzTextureFormat, HeaderSize_IsExactly64Bytes) {
 
 TEST(UzTextureFormat, MipLevelSize_IsExactly24Bytes) {
     EXPECT_EQ(sizeof(UzTextureMipLevel), 24u);
+}
+
+TEST(UzTextureFormat, BC6H_HandcraftedBlockRoundtrip) {
+    UzTextureHeader header;
+    header.width = 4;
+    header.height = 4;
+    header.mipCount = 1;
+    header.format = static_cast<uint32_t>(TextureFormat::BC6H_UF16);
+    const std::vector<uint8_t> block = {
+        0x03, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70,
+        0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0,
+    };
+    UzTextureMipLevel mip;
+    mip.offset = sizeof(UzTextureHeader) + sizeof(UzTextureMipLevel);
+    mip.size = block.size();
+    mip.width = 4;
+    mip.height = 4;
+    std::vector<uint8_t> blob(static_cast<size_t>(mip.offset) + block.size());
+    std::memcpy(blob.data(), &header, sizeof(header));
+    std::memcpy(blob.data() + sizeof(header), &mip, sizeof(mip));
+    std::memcpy(blob.data() + mip.offset, block.data(), block.size());
+
+    const auto result = ReadUzTexture(blob);
+    ASSERT_TRUE(result.success) << result.error;
+    EXPECT_EQ(result.file.header.format, static_cast<uint32_t>(TextureFormat::BC6H_UF16));
+    EXPECT_EQ(result.file.header.width, 4u);
+    EXPECT_EQ(result.file.header.height, 4u);
+    ASSERT_EQ(result.file.mips.size(), 1u);
+    EXPECT_EQ(result.file.mips[0].offset, mip.offset);
+    EXPECT_EQ(result.file.mips[0].size, 16u);
+    ASSERT_EQ(result.file.mipData.size(), 1u);
+    EXPECT_EQ(result.file.mipData[0], block);
+    EXPECT_EQ(WriteUzTexture(result.file.header, result.file.mipData), blob);
+}
+
+TEST(UzTextureFormat, BC6H_BlockMetadataAndMipSizes) {
+    EXPECT_TRUE(IsBlockCompressed(RHIFormat::BC6HUf16));
+    EXPECT_EQ(BytesPerBlock(RHIFormat::BC6HUf16), 16u);
+    EXPECT_EQ(BytesPerTexel(RHIFormat::BC6HUf16), 0u);
+    EXPECT_EQ(TextureFormatToRHI(TextureFormat::BC6H_UF16, false), RHIFormat::BC6HUf16);
+    EXPECT_EQ(TextureFormatToRHI(TextureFormat::BC6H_UF16, true), RHIFormat::BC6HUf16);
+    uint64_t size = 0;
+    ASSERT_TRUE(ComputeUzTextureMipSize(TextureFormat::BC6H_UF16, 1, 1, size));
+    EXPECT_EQ(size, 16u);
+    ASSERT_TRUE(ComputeUzTextureMipSize(TextureFormat::BC6H_UF16, 5, 7, size));
+    EXPECT_EQ(size, 64u);
+    EXPECT_EQ(static_cast<uint32_t>(TextureFormat::BC4), 5u);
+    EXPECT_EQ(static_cast<uint8_t>(RHIFormat::D32FloatS8Uint), 28u);
+    EXPECT_EQ(static_cast<uint8_t>(RHIFormat::BC6HUf16), 29u);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

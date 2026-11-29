@@ -308,6 +308,82 @@ RHIPipelineHandle PipelineLibrary::GetGBufferEqual(bool bindless) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// GBuffer baked-lightmap pipeline (r.Lightmap, phase2_baked-lightmap-gi Phase C)
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// The UZ_LIGHTMAP permutation of the GBuffer shaders: the vertex shader fetches the mesh's UV1 side
+// stream and applies the instance's atlas rect, the pixel shader samples the atlas and writes the
+// baked irradiance to RT4 next to the four stock targets. The GBuffer pass re-draws only its
+// lightmapped commands with it, after the opaque pass, against the finished depth with `Equal`: no
+// stock pipeline grows a fifth target, and RT4 is written only where a lightmapped surface is the
+// visible one. No culling: with `Equal` the depth test alone selects the visible surface, so
+// two-sided (masked) materials keep their back faces.
+
+RHIPipelineHandle PipelineLibrary::GetGBufferLightmap() {
+    if (!m_initialized) {
+        UZ_LOG(Renderer, Error, "PipelineLibrary::GetGBufferLightmap called before Init()");
+        return RHIPipelineHandle::Invalid();
+    }
+    if (m_gbufferLightmap.IsValid()) return m_gbufferLightmap;
+    if (m_gbufferLightmapFailed) return RHIPipelineHandle::Invalid();
+    // UV1 is a bindless StructuredBuffer side stream; there is no SM5 path.
+    if (!m_device->IsBindless()) {
+        UZ_LOG(Renderer, Warning, "PipelineLibrary: r.Lightmap needs the SM6.6 bindless path; baked lightmaps stay off");
+        m_gbufferLightmapFailed = true;
+        return RHIPipelineHandle::Invalid();
+    }
+
+    if (!m_lightmapMeshVS.IsValid()) {
+        m_lightmapMeshVS = m_shaderMgr->CreateShaderWithDefines(
+            EngineShader::LightmapMeshVS, RHIShaderStage::Vertex, "UZ_LIGHTMAP=1");
+    }
+    if (!m_lightmapGBufferPS.IsValid()) {
+        m_lightmapGBufferPS = m_shaderMgr->CreateShaderWithDefines(
+            EngineShader::LightmapGbufferPS, RHIShaderStage::Pixel, "UZ_LIGHTMAP=1");
+    }
+    if (!m_lightmapMeshVS.IsValid() || !m_lightmapGBufferPS.IsValid()) {
+        UZ_LOG(Renderer, Error, "PipelineLibrary: the UZ_LIGHTMAP GBuffer shaders failed to compile; r.Lightmap stays off");
+        m_gbufferLightmapFailed = true;
+        return RHIPipelineHandle::Invalid();
+    }
+
+    RHIGraphicsPipelineDesc desc{};
+    desc.vertexShader  = m_lightmapMeshVS;
+    desc.pixelShader   = m_lightmapGBufferPS;
+    desc.topology      = RHIPrimitiveTopology::TriangleList;
+    desc.rasterizer.cullMode              = RHICullMode::None;
+    desc.depthStencil.depthEnable         = true;
+    desc.depthStencil.depthWrite          = false;                   // the opaque pass wrote it
+    desc.depthStencil.depthFunc           = RHICompareFunc::Equal;   // only the visible surface
+    desc.renderTargetFormats[0]           = RHIFormat::RGBA8Unorm;    // albedo+AO (re-written, same values)
+    desc.renderTargetFormats[1]           = RHIFormat::RGBA16Float;   // octNormal+metallic+roughness
+    desc.renderTargetFormats[2]           = RHIFormat::RGBA32Float;   // world-space position
+    desc.renderTargetFormats[3]           = RHIFormat::RGBA16Float;   // HDR emissive
+    desc.renderTargetFormats[4]           = RHIFormat::RGBA16Float;   // RT4: baked irradiance + atlas alpha
+    desc.renderTargetCount                = 5;
+    // Keep the finished material buffers, including material-graph output.
+    // The equal-depth redraw contributes only baked irradiance.
+    for (uint32_t i = 0; i < 4; ++i) {
+        desc.renderTargetBlend[i].blendEnable = true;
+        desc.renderTargetBlend[i].srcColor = RHIBlendFactor::Zero;
+        desc.renderTargetBlend[i].dstColor = RHIBlendFactor::One;
+        desc.renderTargetBlend[i].srcAlpha = RHIBlendFactor::Zero;
+        desc.renderTargetBlend[i].dstAlpha = RHIBlendFactor::One;
+    }
+    desc.depthStencilFormat               = RHIFormat::D32Float;
+    desc.debugName                        = "GBuffer_Lightmap";
+
+    m_gbufferLightmap = CreateCachedPipeline(desc);
+    if (m_gbufferLightmap.IsValid()) {
+        UZ_LOG(Renderer, Info, "PipelineLibrary: created GBuffer_Lightmap pipeline (UZ_LIGHTMAP, 5 RT)");
+    } else {
+        UZ_LOG(Renderer, Error, "PipelineLibrary: failed to create GBuffer_Lightmap pipeline; r.Lightmap stays off");
+        m_gbufferLightmapFailed = true;
+    }
+    return m_gbufferLightmap;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // GBuffer Masked Pipeline (alpha test, two-sided)
 // ─────────────────────────────────────────────────────────────────────────────
 

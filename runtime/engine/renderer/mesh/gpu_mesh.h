@@ -51,6 +51,10 @@ struct GPUMesh {
     RHIBufferHandle indexBuffer;                        ///< GPU index buffer handle (invalid if non-indexed).
     RHIBufferHandle colorBuffer;                        ///< Optional linear RGBA8 UNORM side stream.
     uint32_t        colorSrvIndex = 0;                  ///< Zero means no color stream (white).
+    /// Optional UV1 side stream (`Mesh::lightmapUVs`, `StructuredBuffer<float2>`), read only by the
+    /// UZ_LIGHTMAP GBuffer permutation (r.Lightmap). Zero means the mesh has no lightmap UVs.
+    RHIBufferHandle lightmapUVBuffer;
+    uint32_t        lightmapUVSrvIndex = 0;
     uint32_t        vbSrvIndex  = UINT32_MAX;           ///< Bindless SRV descriptor index for vertex buffer (SM6.6). UINT32_MAX if not bindless.
     uint32_t        vertexStride = 48;                  ///< Vertex stride in bytes (48 = Vertex, 32 = VertexPacked).
     uint32_t        indexCount  = 0;                    ///< Number of indices for LOD0 (0 = non-indexed mesh).

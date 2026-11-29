@@ -292,14 +292,17 @@ float4 TraceProbeRay(float3 origin, float3 dir, uint materialTableSrv, out float
         float3 L    = normalize(float3(lightDirX, lightDirY, lightDirZ));
         float  NdL  = max(dot(N, L), 0.0);
 
-        // Shadow ray, as the SDF writer's `TraceGDF(shadowOrigin, L, ...) == -1` test.
+        // Shadow ray, as the SDF writer's `TraceGDF(shadowOrigin, L, ...) == -1` test. GI-04: a
+        // directional light is occluded by anything along the whole scene, so the ray runs to
+        // kDirectionalShadowRayTMax, not to the probe-spacing-derived GI trace distance that
+        // let every occluder beyond it sun-light the GI underneath.
         float visibility = 0.0;
         if (NdL > 0.0) {
             RayDesc shadowRay;
             shadowRay.Origin    = hitP + N * kSurfaceBias;
             shadowRay.Direction = L;
             shadowRay.TMin      = kRayTMin;
-            shadowRay.TMax      = maxTraceDistance;
+            shadowRay.TMax      = kDirectionalShadowRayTMax;
 
             RayQuery<RAY_FLAG_FORCE_OPAQUE
                    | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> sq;

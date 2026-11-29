@@ -91,12 +91,12 @@ struct VolumetricCloudsComponent : public CBDirtyMixin {
     // ── Cloud Layer Geometry ─────────────────────────────────────────────
 
     /// Bottom altitude of the cloud layer in km above sea level.
-    /// Standard fair-weather cumulus base altitude. Default: 7.0 km.
-    float layerBottomAltitudeKm = 7.0f;
+    /// Default: 5.0 km (UE5 VolumetricCloudComponent LayerBottomAltitude).
+    float layerBottomAltitudeKm = 5.0f;
 
     /// Height (thickness) of the cloud layer in km.
-    /// Fair-weather cumulus vertical extent. Default: 6.0 km.
-    float layerHeightKm = 6.0f;
+    /// Default: 10.0 km (UE5 VolumetricCloudComponent LayerHeight).
+    float layerHeightKm = 10.0f;
 
     // ── Cloud Density ────────────────────────────────────────────────────
 
@@ -191,28 +191,35 @@ struct VolumetricCloudsComponent : public CBDirtyMixin {
 
     /// @ref Schneider & Vos 2015 — view ray sample count scale
     /// Multiplier for the number of primary ray-march samples during main view rendering.
-    /// Lower values improve performance at the cost of quality. Default: 0.5.
-    float viewSampleCountScale = 0.5f;
+    /// Default: 1.0 (UE5 ViewSampleCountScale). Uploaded to CloudCB; the adaptive march
+    /// (min/max step size, perspective step scale) does not read it yet.
+    float viewSampleCountScale = 1.0f;
 
     /// @ref Schneider & Vos 2015 — reflection view sample count scale
-    /// Multiplier for sample count when tracing clouds in reflections. Default: 0.1.
-    float reflectionViewSampleCountScale = 0.1f;
+    /// Multiplier for sample count when tracing clouds in reflections. Default: 1.0
+    /// (UE5 ReflectionViewSampleCountScale). Clouds are not traced in reflections yet.
+    float reflectionViewSampleCountScale = 1.0f;
 
     /// @ref Schneider & Vos 2015 — shadow view sample count scale
-    /// Multiplier for sample count when tracing cloud shadows. Default: 0.5.
-    float shadowViewSampleCountScale = 0.5f;
+    /// Multiplier for the Beer shadow map sample count (cloud_shadow_cs.hlsl).
+    /// Default: 1.0 (UE5 ShadowViewSampleCountScale).
+    float shadowViewSampleCountScale = 1.0f;
 
     /// @ref Schneider & Vos 2015 — shadow reflection sample count scale
-    /// Multiplier for sample count when tracing cloud shadow reflections. Default: 0.1.
-    float shadowReflectionViewSampleCountScale = 0.1f;
+    /// Multiplier for sample count when tracing cloud shadow reflections. Default: 1.0
+    /// (UE5 ShadowReflectionViewSampleCountScale). Not read by any pass yet.
+    float shadowReflectionViewSampleCountScale = 1.0f;
 
     /// @ref Schneider & Vos 2015 — shadow tracing distance
-    /// Maximum distance for shadow ray tracing in kilometers. Default: 10.0 km.
-    float shadowTracingDistance = 10.0f;
+    /// Maximum distance for shadow ray tracing in kilometers. Default: 15.0 km
+    /// (UE5 ShadowTracingDistance). Uploaded to CloudCB; the light march is bounded by
+    /// r.Cloud.LightMarchHeightScale instead.
+    float shadowTracingDistance = 15.0f;
 
     /// @ref Schneider & Vos 2015 — early termination transmittance threshold
-    /// Stop tracing when accumulated transmittance drops below this value. Default: 0.01.
-    float stopTracingTransmittanceThreshold = 0.01f;
+    /// Stop tracing when accumulated transmittance drops below this value. Default: 0.005
+    /// (UE5 StopTracingTransmittanceThreshold).
+    float stopTracingTransmittanceThreshold = 0.005f;
 
     // ── Aerial Perspective Scattering ───────────────────────────────────────
 
@@ -221,23 +228,38 @@ struct VolumetricCloudsComponent : public CBDirtyMixin {
     float aerialPerspectiveRayleighScatteringStartDistance = 0.0f;
 
     /// @ref Hillaire 2020 — Rayleigh scattering fade distance
-    /// Distance over which Rayleigh scattering on clouds fades in, in kilometers. Default: 10.0 km.
-    float aerialPerspectiveRayleighScatteringFadeDistance = 10.0f;
+    /// Distance over which Rayleigh scattering on clouds fades in, in kilometers. Default: 0.0 km
+    /// (UE5: all four aerial perspective distances default to 0). Uploaded to CloudCB; the
+    /// composite's aerial perspective does not read it yet.
+    float aerialPerspectiveRayleighScatteringFadeDistance = 0.0f;
 
     /// @ref Hillaire 2020 — Mie scattering start distance
     /// Distance from camera where Mie scattering on clouds begins in kilometers. Default: 0.0 km.
     float aerialPerspectiveMieScatteringStartDistance = 0.0f;
 
     /// @ref Hillaire 2020 — Mie scattering fade distance
-    /// Distance over which Mie scattering on clouds fades in, in kilometers. Default: 10.0 km.
-    float aerialPerspectiveMieScatteringFadeDistance = 10.0f;
+    /// Distance over which Mie scattering on clouds fades in, in kilometers. Default: 0.0 km
+    /// (UE5: all four aerial perspective distances default to 0). Uploaded to CloudCB; the
+    /// composite's aerial perspective does not read it yet.
+    float aerialPerspectiveMieScatteringFadeDistance = 0.0f;
 
     // ── Sky Light Occlusion ─────────────────────────────────────────────────
 
     /// @ref Schneider & Vos 2015 — sky light cloud bottom occlusion
     /// Occlusion factor applied to sky light at the bottom of the cloud layer [0,1].
-    /// Simulates reduced ambient light under thick clouds. Default: 0.2.
-    float skyLightCloudBottomOcclusion = 0.2f;
+    /// Simulates reduced ambient light under thick clouds. Default: 0.5
+    /// (UE5 SkyLightCloudBottomOcclusion). Uploaded to CloudCB; the march still takes its
+    /// bottom visibility from r.Cloud.SkyBottomVisibility (engine-specific normalisation).
+    float skyLightCloudBottomOcclusion = 0.5f;
+
+    // ── Atmospheric Light Transmittance ─────────────────────────────────────
+
+    /// @ref UE5 VolumetricCloudComponent::bUsePerSampleAtmosphericLightTransmittance
+    /// The sun reaching the clouds is attenuated by the sky atmosphere's transmittance LUT
+    /// (and eclipsed by the planet). false: one lookup per view ray at the cloud layer entry
+    /// point; true: one lookup per ray-march sample (altitude-dependent sun tint, costlier).
+    /// Default: false (UE5). Requires a SkyAtmosphereComponent; no-op under an HDRI sky.
+    bool usePerSampleAtmosphericLightTransmittance = false;
 
     // ── Tracing Distance Mode ───────────────────────────────────────────────
 

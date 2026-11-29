@@ -3,8 +3,8 @@
 /// UzEngine Lightmap UV Generator — xatlas wrapper
 ///
 /// Generates a secondary UV set (UV1) for lightmap baking using xatlas.
-/// Called by MeshImporter when `--generate-lightmap-uvs` is enabled or
-/// when the mesh is missing UV1.
+/// Called by importers only when `--generate-lightmap-uvs` is enabled and
+/// the mesh is missing UV1.
 ///
 /// @ref xatlas — https://github.com/jpcy/xatlas
 ///
@@ -37,6 +37,7 @@ struct LightmapUVOptions {
 
 /// Output of lightmap UV generation.
 struct LightmapUVOutput {
+    std::vector<uint32_t> vertexRemap; ///< Output vertex -> input vertex, including chart splits.
     std::vector<float>    uvs;         ///< UV1 coordinates (2 floats per output vertex)
     std::vector<uint32_t> indices;     ///< Remapped index buffer
     std::vector<float>    positions;   ///< Remapped positions (3 floats per vertex, xatlas may split vertices)

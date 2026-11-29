@@ -26,8 +26,12 @@ std::vector<uint8_t> WriteUzMesh(
     const std::vector<UzMeshSubmesh>& submeshes,
     const std::vector<uint8_t>& vertexData,
     const std::vector<uint8_t>& indexData,
-    const std::string& skeletonPath) {
+    const std::string& skeletonPath,
+    const std::vector<float>& lightmapUVs) {
     UZ_PROFILE_FUNCTION();
+    const bool hasLightmapUV = (header.flags & kUzMeshFlag_HasLightmapUV) != 0;
+    if (hasLightmapUV && lightmapUVs.size() != static_cast<size_t>(header.vertexCount) * 2)
+        return {};
 
     // Compute layout offsets with 64-byte alignment
     const uint32_t afterHeader = sizeof(UzMeshHeader);
@@ -43,11 +47,12 @@ std::vector<uint8_t> WriteUzMesh(
     const uint32_t skelPathLen = skeletonPath.empty()
                                      ? 0u
                                      : static_cast<uint32_t>(skeletonPath.size() + 1); // +1 for null
-    const uint32_t totalSize = afterIndex + skelPathLen;
+    const size_t lightmapBytes = hasLightmapUV ? lightmapUVs.size() * sizeof(float) : 0;
+    const size_t totalSize = afterIndex + skelPathLen + lightmapBytes;
 
     // Fill computed offsets and skinned metadata into header
     header.magic = kUzMeshMagic;
-    header.version = kUzMeshVersion;
+    header.version = hasLightmapUV ? kUzMeshVersion : 2;
     header.vertexDataOffset = vertexOffset;
     header.indexDataOffset = indexOffset;
 
@@ -76,6 +81,8 @@ std::vector<uint8_t> WriteUzMesh(
         // Write null-terminated skeleton path after index data
         std::memcpy(out.data() + afterIndex, skeletonPath.c_str(), skelPathLen);
     }
+    if (lightmapBytes)
+        std::memcpy(out.data() + afterIndex + skelPathLen, lightmapUVs.data(), lightmapBytes);
 
     return out;
 }
@@ -103,7 +110,7 @@ UzMeshParseResult ReadUzMesh(const std::vector<uint8_t>& data) {
     }
 
     // Reject unknown flag bits — only kUzMeshFlag_Skinned (0x1) is defined
-    constexpr uint32_t kKnownFlags = kUzMeshFlag_Skinned;
+    constexpr uint32_t kKnownFlags = kUzMeshFlag_Skinned | kUzMeshFlag_HasLightmapUV;
     if (result.file.header.flags & ~kKnownFlags) {
         result.error = "Unknown flags in .uzmesh header: 0x" +
                        std::to_string(result.file.header.flags);
@@ -111,6 +118,10 @@ UzMeshParseResult ReadUzMesh(const std::vector<uint8_t>& data) {
     }
 
     const auto& h = result.file.header;
+    if ((h.flags & kUzMeshFlag_HasLightmapUV) && h.version < 3) {
+        result.error = "Lightmap UV side stream requires .uzmesh v3";
+        return result;
+    }
 
     // Consumers reinterpret vertex/index bytes by these strides, so a zero vertex
     // stride or a non-2/4 index stride would make them read past the data.
@@ -186,6 +197,17 @@ UzMeshParseResult ReadUzMesh(const std::vector<uint8_t>& data) {
         }
     }
 
+    if (h.flags & kUzMeshFlag_HasLightmapUV) {
+        const size_t offset = static_cast<size_t>(h.indexDataOffset) + indexBytes +
+            ((h.flags & kUzMeshFlag_Skinned) ? h.reserved[0] : 0);
+        const size_t bytes = static_cast<size_t>(h.vertexCount) * 2 * sizeof(float);
+        if (offset > data.size() || bytes > data.size() - offset) {
+            result.error = "Data truncated - lightmap UV side stream exceeds file size";
+            return result;
+        }
+        result.file.lightmapUVs.resize(static_cast<size_t>(h.vertexCount) * 2);
+        if (bytes) std::memcpy(result.file.lightmapUVs.data(), data.data() + offset, bytes);
+    }
     result.success = true;
     return result;
 }

@@ -685,9 +685,11 @@ void GlobalDistanceField::CopyRawFieldTo(IRHICommandList* cmdList, ClipmapData& 
 /// i_new = i_old + (c_old - c_new) / voxel. Logs one line and releases the buffers.
 void GlobalDistanceField::ServiceFieldCompare() {
     if (!m_fieldComparePending) return;
+    // GI-09: four frames exceed the three in flight (Application::kFramesInFlight): the app waits on
+    // frame fence N % 3 before recording frame N, so the frame that recorded the copies has completed
+    // and the readback heaps map without the WaitIdle that used to drain the GPU here.
     if (++m_fieldCompareAge < 4) return;
     m_fieldComparePending = false;
-    m_device->WaitIdle();
     const auto* before = static_cast<const uint8_t*>(m_device->MapBuffer(m_fieldBefore));
     const auto* after  = static_cast<const uint8_t*>(m_device->MapBuffer(m_fieldAfter));
     const uint32_t res = m_fieldResolution;

@@ -30,6 +30,7 @@
 #include "volumetric_fog_pass.h"
 #include "pathtracing/path_tracer_pass.h"
 #include "pathtracing/pipeline_path_tracer_pass.h"
+#include "pathtracing/lightmap_baker.h"
 #include "fog_renderer.h"
 #include "profiler.h"
 #include "rhi.h"
@@ -125,10 +126,67 @@ static auto* cv_SunShadowDenoiseRotate = UZ_CVAR_BOOL("r.Shadows.SoftPCSS.Denois
 
 namespace uz {
 
+// ── Offline lightmap bake (--bake-lightmaps, phase2_baked-lightmap-gi Phase D) ──────────
+// The bake is a producer: it writes the atlas the UZ_LIGHTMAP path consumes and never touches
+// this frame's lighting. It needs the DXR TLAS (r.RayTracing) and the path tracer pass, whose
+// material / light tables and closest-hit it traces with.
+void SceneRenderer::RequestLightmapBake(const LightmapBakeRequest& request) {
+    m_lightmapBakePending = std::make_unique<LightmapBakeRequest>(request);
+}
+
+LightmapBakeState SceneRenderer::GetLightmapBakeState() const {
+    if (m_lightmapBaker) return m_lightmapBaker->GetState();
+    return m_lightmapBakePending ? LightmapBakeState::Rasterizing : LightmapBakeState::Idle;
+}
+
+std::string SceneRenderer::GetLightmapBakeSummary() const {
+    return m_lightmapBaker ? m_lightmapBaker->GetSummary() : std::string();
+}
+
+double SceneRenderer::GetLightmapBakeSeconds() const {
+    return m_lightmapBaker ? m_lightmapBaker->GetBakeSeconds() : 0.0;
+}
+
+void SceneRenderer::RegisterLightmapBakePasses(rg::RgBuilder& rgBuilder, FrameContext& ctx) {
+    const bool active = m_lightmapBaker && m_lightmapBaker->IsActive();
+    if (!m_lightmapBakePending && !active) return;
+    // Failures surface through the baker's state so the CLI poll sees Failed + a reason.
+    if (!m_lightmapBaker) m_lightmapBaker = std::make_unique<LightmapBaker>();
+    if (!m_rtManager || !m_rtManager->IsEnabled()) {
+        m_lightmapBakePending.reset();
+        m_lightmapBaker->Abort("--bake-lightmaps requires an enabled DXR TLAS (r.RayTracing=1 on a DXR-capable DX12 device)");
+        return;
+    }
+    if (!m_pipelinePathTracer) {
+        m_pipelinePathTracer = std::make_unique<PipelinePathTracerPass>();
+        if (!m_pipelinePathTracer->Init(m_device)) {
+            m_pipelinePathTracer.reset();
+            m_lightmapBakePending.reset();
+            m_lightmapBaker->Abort("path tracer pass init failed (the bake traces with its tables and closest-hit)");
+            return;
+        }
+    }
+    if (m_lightmapBakePending && !m_lightmapBaker->Init(m_device, *m_pipelinePathTracer)) {
+        m_lightmapBakePending.reset();
+        m_lightmapBaker->Abort("lightmap baker init failed (shader compile or state object)");
+        return;
+    }
+    if (m_lightmapBakePending) {
+        m_lightmapBaker->Request(*m_lightmapBakePending);
+        m_lightmapBakePending.reset();
+    }
+    const uint32_t skySrv = m_hdriActive ? m_hdriCubemapSrv
+                         : (m_skyCubemapFilled ? m_skyCubemapSrv : UINT32_MAX);
+    m_lightmapBaker->AddPasses(rgBuilder, ctx.perFrameAlloc, *m_rtManager, ctx.cmdList,
+                               ctx.drawList.GetCommands(), m_meshes, skySrv, ctx.frameIndex, ctx.world, ctx.vfs);
+}
+
 void SceneRenderer::RegisterLightingPasses(rg::RgBuilder& rgBuilder, FrameContext& ctx) {
     UZ_PROFILE_FUNCTION();
 
     if (m_renderPath != RenderPath::Deferred) return;
+
+    RegisterLightmapBakePasses(rgBuilder, ctx);
 
     if (cv_PipelinePathTracer->value >= 0.5f) {
         if (!m_rtManager || !m_rtManager->IsEnabled()) {

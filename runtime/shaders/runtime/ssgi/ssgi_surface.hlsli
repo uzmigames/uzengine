@@ -93,11 +93,22 @@ float3 UnpackSurfaceNormal(float packed) {
 }
 /// @constants A 1 cm floor handles reconstruction roundoff; 0.1% camera distance scales plane tolerance.
 float SurfacePlaneTolerance(float3 position) { return max(1.0, length(position - cameraPos.xyz) * 0.001); }
-/// @constants Normal agreement of at least 0.9 and the receiver-plane tolerance reject disconnected surfaces.
-bool SurfaceCompatible(float3 center, float3 normal, float3 samplePosition, float3 sampleNormal) {
+/// The receiver-plane tolerance for a surface that MOVED since the last frame (r.SSGI.TemporalVelocity,
+/// GI-05): its stored history geometry is where the point was, so the 0.1% static tolerance would
+/// reject every object that moved more than a millimetre per metre of distance. 2% of the camera
+/// distance is the relative-depth rule nrd_reproject_cs.hlsl validates NRD's velocity-reprojected
+/// history with; the normal test stays at 0.9.
+/// @constants 2% of the camera distance (nrd_reproject_cs: `abs(old - expected) <= .02 * max(...)`).
+float SurfaceMovingPlaneTolerance(float3 position) { return max(1.0, length(position - cameraPos.xyz) * 0.02); }
+/// @constants Normal agreement of at least 0.9 and the given receiver-plane tolerance reject disconnected surfaces.
+bool SurfaceCompatibleTolerance(float3 center, float3 normal, float3 samplePosition, float3 sampleNormal, float tolerance) {
     float3 delta = samplePosition - center;
     float planeDistance = max(abs(dot(delta,normal)),abs(dot(delta,sampleNormal)));
-    return dot(normal,sampleNormal) >= 0.9 && planeDistance <= SurfacePlaneTolerance(center);
+    return dot(normal,sampleNormal) >= 0.9 && planeDistance <= tolerance;
+}
+/// @constants Normal agreement of at least 0.9 and the receiver-plane tolerance reject disconnected surfaces.
+bool SurfaceCompatible(float3 center, float3 normal, float3 samplePosition, float3 sampleNormal) {
+    return SurfaceCompatibleTolerance(center, normal, samplePosition, sampleNormal, SurfacePlaneTolerance(center));
 }
 /// @constants Symmetric plane distance rejects parallel disconnected surfaces; normal cosine power is caller-controlled.
 float SurfaceWeight(float3 center, float3 normal, float3 samplePosition, float3 sampleNormal, float normalPower) {

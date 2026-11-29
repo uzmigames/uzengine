@@ -232,6 +232,7 @@ ALIASES = {
         '_t3': 'metallicIndex', '_t4': 'aoIndex', '_n': 'normalIndex', '_r': 'roughnessIndex',
         '_m': 'metallicIndex', '_a': 'aoIndex', '_pad': 'emissiveIndex',
         'glassThickness': 'displacementScale', 'sceneColorSrvIndex': 'heightmapSrvIndex',
+        '_lightmapMaterialPad': 'emissiveColorR',
     },
 }
 
@@ -271,6 +272,9 @@ for shader in ('gbuffer/gbuffer_ps.hlsl', 'gbuffer/mesh_vs.hlsl', 'gbuffer/mesh_
                'gbuffer/translucent_ps.hlsl', 'lighting/shadow_depth_vs.hlsl', 'lighting/probe_capture_ps.hlsl'):
     TIER_A.append(layout_entry(shader, 'PerObjectCB', PARAMS + 'constant_buffers.h',
                                before='gbuffer_ps.perobject.before.hlsl' if shader == 'gbuffer/gbuffer_ps.hlsl' else None))
+for shader in ('gbuffer/gbuffer_ps.hlsl', 'gbuffer/mesh_vs.hlsl'):
+    TIER_A.append(layout_entry(shader, 'PerObjectCB', PARAMS + 'constant_buffers.h',
+                               defines=('-D', 'UZ_LIGHTMAP=1', '-D', 'UZ_BINDLESS=1')))
 TIER_A += [
     layout_entry('denoising/rough_specular_common.hlsli', 'RoughSpecularConfig',
                  PASSES + 'gi/rough_specular_reconstruction.cpp'),
@@ -325,7 +329,8 @@ TIER_A += [
     layout_entry('atmosphere/sky_atmosphere_ps.hlsl', 'SkyAtmosphereCB', PARAMS + 'constant_buffers.h'),
     layout_entry('atmosphere/aerial_perspective_volume_cs.hlsl', 'APVolumeCB',
                  PASSES + 'atmosphere/aerial_perspective_volume_pass.h',
-                 aliases={'cameraPosWorld': 'cameraPosX', 'sunDirIntensity': 'sunDirX'}),
+                 aliases={'cameraPosWorld': 'cameraPosX', 'sunDirIntensity': 'sunDirX',
+                          '_apPad0': '_pad0', 'sunColorRgb': 'sunColorR'}),
     layout_entry('atmosphere/cloud_temporal_cs.hlsl', 'CloudTemporalCB', PASSES + 'atmosphere/cloud_pass.cpp',
                  aliases={'cameraPosKm': 'cameraPos', '_padding': 'padding'}),
     *[layout_entry(shader, 'ShadowCB', PASSES + 'atmosphere/cloud_pass.cpp', 'CloudShadowCB',
@@ -426,6 +431,16 @@ TIER_B = [
     # Pass-private GI-ReSTIR block (b4): 8 DWORDs; the private DXR root stays 24.
     layout_entry('include/restir_gi.hlsli', 'RestirGIRoot',
                  PASSES + 'pathtracing/pipeline_path_tracer_pass.h'),
+    # Baked-lightmap offline baker roots (phase2_baked-lightmap-gi Phase D): the UV1-chart raster,
+    # DXR bake accumulate, texture-space denoise and seam-dilate dispatches. Each cbuffer mirrors a
+    # C++ root struct in lightmap_baker.h with a sizeof static_assert; offline tool, no frame-root growth.
+    *[layout_entry('pathtracing/' + shader + '.hlsl', struct,
+                   PASSES + 'pathtracing/lightmap_baker.h')
+      for shader, struct in (
+          ('lightmap_bake_raygen', 'LightmapBakeRoot'),
+          ('lightmap_raster_cs', 'LightmapRasterRoot'),
+          ('lightmap_denoise_cs', 'LightmapDenoiseRoot'),
+          ('lightmap_dilate_cs', 'LightmapDilateRoot'))],
     *[layout_entry(shader, 'VFXBillboardConstants', PASSES + 'vfx/particle_render_pass.h',
                    'ParticleBillboardIndices')
       for shader in ('vfx/particle_billboard_vs.hlsl', 'vfx/particle_billboard_ps.hlsl')],
@@ -697,7 +712,7 @@ def cpp_offsets(header_path: str, struct: str, fields: list[str], workdir: str,
     src = os.path.join(workdir, f'{struct}_offsets.cpp')
     exe = os.path.join(workdir, f'{struct}_offsets.exe')
     open(src, 'w', encoding='utf-8').write(body)
-    r = subprocess.run(['zig', 'c++', '-std=c++17', src, '-o', exe], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([os.environ.get('ZIG', 'zig'), 'c++', '-std=c++17', src, '-o', exe], capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         raise SystemExit(f'cannot compile the C++ side of {struct}:\n{r.stderr[-2000:]}')
     out = subprocess.run([exe], capture_output=True, text=True, timeout=10).stdout

@@ -40,8 +40,21 @@
 #include "pak_format.h"
 #include "asset_manifest.h"
 #include "shader_compiler.h"
+#include "application.h"
+#include "scene_loader.h"
+#include "scene_renderer.h"
+#include "world.h"
+#include "vfs.h"
+#include "cvar.h"
+#include "name_component.h"
+#include "static_mesh_component.h"
+#include "../engine/renderer/passes/pathtracing/lightmap_baker.h"
 
+#include <json.hpp>
+#include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <chrono>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
@@ -49,6 +62,8 @@
 #include <future>
 #include <iostream>
 #include <mutex>
+#include <map>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -70,6 +85,12 @@ struct CookArgs {
     bool verbose = false;      ///< Enable debug-level logging
     bool noCompress = false;   ///< Skip BC compression for textures (keep RGBA8)
     bool texturesOnly = false; ///< Only register TextureImporter (skip FBX/mesh/shader)
+    bool generateLightmapUVs = false;
+    bool bakeLightmaps = false;
+    std::string scenePath;
+    std::string contentRoot;
+    uint32_t atlasSize = 512;
+    uint32_t samples = 256;
 };
 
 /// Parses CLI arguments into a CookArgs struct.
@@ -92,11 +113,52 @@ static bool ParseArgs(int argc, char** argv, CookArgs& args) {
             args.noCompress = true;
         } else if (arg == "--textures-only") {
             args.texturesOnly = true;
+        } else if (arg == "--generate-lightmap-uvs") {
+            args.generateLightmapUVs = true;
+        } else if (arg == "--bake-lightmaps") {
+            args.bakeLightmaps = true;
+            if (i + 1 >= argc || std::string_view(argv[i + 1]).starts_with("--")) {
+                std::cerr << "--bake-lightmaps requires a .uzscene path\n";
+                return false;
+            }
+            args.scenePath = argv[++i];
+        } else if (arg == "--content-root") {
+            if (i + 1 >= argc || std::string_view(argv[i + 1]).starts_with("--")) {
+                std::cerr << "--content-root requires a directory\n";
+                return false;
+            }
+            args.contentRoot = argv[++i];
+        } else if (arg == "--atlas-size" || arg == "--samples") {
+            uint32_t value = 0;
+            if (i + 1 >= argc) return false;
+            const std::string_view text = argv[++i];
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+            const uint32_t maximum = arg == "--atlas-size" ? 4096 : 65536;
+            const uint32_t minimum = arg == "--atlas-size" ? 64 : 1;
+            if (parsed.ec != std::errc() || parsed.ptr != text.data() + text.size()
+                || value < minimum || value > maximum) {
+                std::cerr << arg << " requires an integer in [" << minimum << ", " << maximum << "]\n";
+                return false;
+            }
+            if (arg == "--atlas-size") args.atlasSize = value;
+            else args.samples = value;
         }
     }
 
+    if (args.bakeLightmaps) {
+        if (fs::path(args.scenePath).extension() != ".uzscene"
+            || !args.sourceDir.empty() || !args.outputDir.empty() || !args.pakName.empty()
+            || args.generateLightmapUVs || args.texturesOnly || args.noCompress) {
+            std::cerr << "Bake usage: uzcook --bake-lightmaps <scene.uzscene> [--content-root <dir>]"
+                         " [--atlas-size 512] [--samples 256] [--verbose]\n"
+                         "Cook missing UV1 first with --source <dir> --output <dir> --generate-lightmap-uvs.\n";
+            return false;
+        }
+        return true;
+    }
     if (args.sourceDir.empty() || args.outputDir.empty()) {
-        std::cerr << "Usage: uzcook --source <dir> --output <dir> [--pak <name>] [--verbose] [--no-compress]\n";
+        std::cerr << "Usage: uzcook --source <dir> --output <dir> [--pak <name>] [--verbose] [--no-compress] [--generate-lightmap-uvs]\n"
+                     "       uzcook --bake-lightmaps <scene.uzscene> [--content-root <dir>] [--atlas-size 512] [--samples 256] [--verbose]\n";
         return false;
     }
     return true;
@@ -306,6 +368,222 @@ static void SelectTextureFormat(const std::string& filename,
 // Main cook pipeline
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Locate value spans in an already validated JSON document. Only lightmap
+// values are replaced; all other source bytes, including whitespace, survive.
+struct JsonTextSpan { size_t begin, end; };
+
+static size_t JsonValueEnd(std::string_view text, size_t begin) {
+    size_t pos = begin;
+    int depth = 0;
+    do {
+        const char c = text[pos++];
+        if (c == '"') {
+            while (text[pos] != '"') {
+                if (text[pos] == '\\') ++pos;
+                ++pos;
+            }
+            ++pos;
+            if (depth == 0) return pos;
+        } else if (c == '{' || c == '[') {
+            ++depth;
+        } else if (c == '}' || c == ']') {
+            --depth;
+        }
+        if (depth == 0 && (pos == text.size() || text[pos] == ',' || text[pos] == '}'
+            || text[pos] == ']' || std::isspace(static_cast<unsigned char>(text[pos])))) break;
+    } while (pos < text.size());
+    return pos;
+}
+
+static std::map<std::string, JsonTextSpan> JsonMembers(std::string_view text, JsonTextSpan object) {
+    std::map<std::string, JsonTextSpan> members;
+    size_t pos = object.begin + 1;
+    while (true) {
+        pos = text.find_first_not_of(" \t\r\n,", pos);
+        if (text[pos] == '}') break;
+        const size_t keyEnd = JsonValueEnd(text, pos);
+        const std::string key = nlohmann::json::parse(text.substr(pos, keyEnd - pos)).get<std::string>();
+        pos = text.find_first_not_of(" \t\r\n:", keyEnd);
+        const size_t end = JsonValueEnd(text, pos);
+        members[key] = {pos, end};
+        pos = end;
+    }
+    return members;
+}
+
+struct JsonTextEdit { JsonTextSpan span; std::string value; };
+
+static void QueueLightmapFields(std::string_view text, JsonTextSpan object,
+                               const nlohmann::json& fields, std::vector<JsonTextEdit>& edits) {
+    const auto members = JsonMembers(text, object);
+    std::string appended;
+    for (const auto& [key, value] : fields.items()) {
+        if (const auto it = members.find(key); it != members.end()) {
+            edits.push_back({it->second, value.dump()});
+        } else {
+            if (!members.empty() || !appended.empty()) appended += ',';
+            appended += nlohmann::json(key).dump() + ':' + value.dump();
+        }
+    }
+    if (!appended.empty()) edits.push_back({{object.end - 1, object.end - 1}, std::move(appended)});
+}
+
+// Reuse Application's hidden-window host: its --headless still creates a real
+// HWND, swapchain and full SceneRenderer. No separate bake renderer lifecycle.
+class LightmapCookApplication final : public uz::Application {
+public:
+    LightmapCookApplication(const CookArgs& args, std::string root, std::string scene)
+        : m_args(args), m_root(std::move(root)), m_scene(std::move(scene)) {}
+
+    uz::ApplicationConfig Configure() override {
+        uz::ApplicationConfig config;
+        config.title = "uzcook lightmap bake";
+        config.width = 960;
+        config.height = 540;
+        config.vfsRoot = m_root;
+        config.forceLooseVFS = true;
+        return config;
+    }
+
+    void OnStart() override {
+        const auto bytes = GetVFS().Read(m_scene);
+        m_originalScene.assign(bytes.begin(), bytes.end());
+        if (bytes.empty() || uz::LoadScene(GetWorld(), bytes, m_scene, &GetVFS()) == 0) {
+            UZ_LOG(Cook, Error, "Cannot load bake scene '{}'", m_scene);
+            Quit();
+            return;
+        }
+        GetRenderer().SetPreloading(true);
+    }
+
+    void OnUpdate(float) override {
+        auto& renderer = GetRenderer();
+        if (std::chrono::steady_clock::now() - m_start > std::chrono::minutes(3)) {
+            UZ_LOG(Cook, Error, "Lightmap bake timed out: '{}'", m_scene);
+            Quit();
+            return;
+        }
+        if (!m_requested) {
+            if (!renderer.IsSceneFullyLoaded() || m_readyFrames++ < 2) return;
+            uz::LightmapBakeRequest request;
+            request.sceneVfsPath = m_scene;
+            request.atlasSize = m_args.atlasSize;
+            request.samplesPerTexel = m_args.samples;
+            renderer.SetPreloading(false);
+            renderer.RequestLightmapBake(request);
+            m_requested = true;
+            return;
+        }
+        const auto state = renderer.GetLightmapBakeState();
+        if (state == uz::LightmapBakeState::Done || state == uz::LightmapBakeState::Failed) {
+            m_success = state == uz::LightmapBakeState::Done;
+            if (m_success) {
+                try {
+                    const auto original = nlohmann::json::parse(m_originalScene);
+                    const size_t begin = m_originalScene.find('{');
+                    const JsonTextSpan root{begin, JsonValueEnd(m_originalScene, begin)};
+                    const auto rootMembers = JsonMembers(m_originalScene, root);
+                    std::map<std::string, std::vector<size_t>> namedEntities;
+                    std::vector<JsonTextSpan> entitySpans;
+                    size_t pos = rootMembers.at("entities").begin + 1;
+                    for (const auto& entity : original.at("entities")) {
+                        pos = m_originalScene.find_first_not_of(" \t\r\n,", pos);
+                        const size_t end = JsonValueEnd(m_originalScene, pos);
+                        const std::string name = entity.value("name", std::string());
+                        if (!name.empty()) namedEntities[name].push_back(entitySpans.size());
+                        entitySpans.push_back({pos, end});
+                        pos = end;
+                    }
+                    std::vector<JsonTextEdit> edits;
+                    QueueLightmapFields(m_originalScene, root, {{"lightmapPath", GetWorld().lightmapPath}}, edits);
+                    auto& registry = GetWorld().GetRegistry();
+                    std::map<std::string, size_t> worldNames;
+                    for (auto [entity, name] : registry.view<uz::CName>().each()) ++worldNames[name.name];
+                    for (auto [entity, mesh] : registry.view<uz::StaticMeshComponent>().each()) {
+                        if (!mesh.lightmapped) continue;
+                        const auto* name = registry.try_get<uz::CName>(entity);
+                        const auto match = name ? namedEntities.find(name->name) : namedEntities.end();
+                        if (!name || name->name.empty() || match == namedEntities.end()
+                            || match->second.size() != 1 || worldNames[name->name] != 1) {
+                            UZ_LOG(Cook, Warning, "Skipping lightmap metadata for unnamed, unmatched or ambiguous entity '{}'",
+                                   name ? name->name : std::string());
+                            continue;
+                        }
+                        const auto entityMembers = JsonMembers(m_originalScene, entitySpans[match->second.front()]);
+                        const auto components = JsonMembers(m_originalScene, entityMembers.at("components"));
+                        if (!components.contains("mesh")) {
+                            UZ_LOG(Cook, Warning, "Skipping lightmap metadata: entity '{}' has no original mesh", name->name);
+                            continue;
+                        }
+                        QueueLightmapFields(m_originalScene, components.at("mesh"),
+                            {{"lightmapped", true}, {"lightmapScaleBias", {mesh.lightmapScaleX, mesh.lightmapScaleY,
+                                                                         mesh.lightmapBiasX, mesh.lightmapBiasY}}}, edits);
+                    }
+                    std::sort(edits.begin(), edits.end(), [](const auto& a, const auto& b) {
+                        return a.span.begin > b.span.begin;
+                    });
+                    std::string merged = m_originalScene;
+                    for (const auto& edit : edits)
+                        merged.replace(edit.span.begin, edit.span.end - edit.span.begin, edit.value);
+                    const auto scenePath = GetVFS().ResolvePath(m_scene);
+                    std::ofstream out(*scenePath, std::ios::binary | std::ios::trunc);
+                    out.write(merged.data(), static_cast<std::streamsize>(merged.size()));
+                    if (!out) throw std::runtime_error("cannot write merged scene");
+                } catch (const std::exception& e) {
+                    std::cerr << "Cannot merge baked scene '" << m_scene << "': " << e.what() << '\n';
+                    m_success = false;
+                }
+                std::cout << renderer.GetLightmapBakeSummary() << '\n';
+            } else {
+                std::cerr << "Lightmap bake failed: " << renderer.GetLightmapBakeSummary() << '\n';
+            }
+            Quit();
+        }
+    }
+
+    bool Succeeded() const { return m_success; }
+
+private:
+    const CookArgs& m_args;
+    std::string m_root;
+    std::string m_scene;
+    std::string m_originalScene;
+    std::chrono::steady_clock::time_point m_start = std::chrono::steady_clock::now();
+    uint32_t m_readyFrames = 0;
+    bool m_requested = false;
+    bool m_success = false;
+};
+
+static int BakeLightmaps(const CookArgs& args) {
+    uz::LogSetLevel(uz::LogLevel::Warning);
+    std::error_code ec;
+    const auto scene = fs::absolute(args.scenePath, ec).lexically_normal();
+    if (ec || !fs::is_regular_file(scene, ec)) {
+        std::cerr << "Bake scene does not exist: " << args.scenePath << '\n';
+        return 1;
+    }
+    // Standard content/scenes layout works without extra flags. Other layouts
+    // can name their VFS root explicitly.
+    const auto root = args.contentRoot.empty()
+        ? (scene.parent_path().filename() == "scenes" ? scene.parent_path().parent_path() : scene.parent_path())
+        : fs::absolute(args.contentRoot, ec).lexically_normal();
+    uz::LooseFileVFS vfs(root.string());
+    const auto logical = scene.lexically_relative(root).generic_string();
+    if (ec || !vfs.ResolvePath(logical)) {
+        std::cerr << "Bake scene must be inside --content-root\n";
+        return 1;
+    }
+    uz::CVarRegistry::Get().Set("r.RayTracing", 1.0f);
+    uz::CVarRegistry::Get().Set("r.Lightmap", 0.0f);
+    LightmapCookApplication app(args, root.string(), logical);
+    std::vector<std::string> hostArgs = {"uzcook", "--headless"};
+    if (args.verbose) hostArgs.push_back("--verbose");
+    std::vector<char*> argv;
+    for (auto& arg : hostArgs) argv.push_back(arg.data());
+    const int result = app.Run(static_cast<int>(argv.size()), argv.data());
+    return result != 0 ? result : (app.Succeeded() ? 0 : 1);
+}
+
 int main(int argc, char** argv) {
     uz::LogInit();
 
@@ -313,6 +591,7 @@ int main(int argc, char** argv) {
     if (!ParseArgs(argc, argv, args)) {
         return 1;
     }
+    if (args.bakeLightmaps) return BakeLightmaps(args);
 
     UZ_LOG(Cook, Info, "Cook starting: source='{}', output='{}'",
            args.sourceDir, args.outputDir);
@@ -430,6 +709,14 @@ int main(int argc, char** argv) {
         auto sidecarResult = uz::ReadSidecarFile(sidecarPath);
         bool canSkip = sidecarResult.success &&
             !uz::NeedsReimport(sidecarResult.sidecar, sourceHashHex, importer->Version());
+        const bool meshImporter = std::string(importer->Name()) == "mesh" ||
+                                  std::string(importer->Name()) == "fbx";
+        if (canSkip && meshImporter) {
+            const auto& saved = sidecarResult.sidecar.options;
+            const auto it = saved.find("generate_lightmap_uvs");
+            const bool previous = it != saved.end() && it->second == "true";
+            if (previous != args.generateLightmapUVs) canSkip = false;
+        }
 
         // Binary staleness: if uzcook was recompiled after the sidecar was
         // written, importer code may have changed — force reimport.
@@ -480,6 +767,7 @@ int main(int argc, char** argv) {
         }
 
         uz::AssetImportOptions options;
+        options.generateLightmapUVs = meshImporter && args.generateLightmapUVs;
 
         if (std::string(importer->Name()) == "shader") {
             options.entryPoint = "main";
@@ -530,6 +818,8 @@ int main(int argc, char** argv) {
                                      std::to_string(static_cast<uint32_t>(t->options.textureCompression)) +
                                      (t->options.textureSRGB ? "srgb" : "linear");
             uint64_t optionsHash = uz::AssetCache::HashString(optionsStr);
+            if (t->options.generateLightmapUVs)
+                optionsHash = uz::AssetCache::HashString(optionsStr + "generate-lightmap-uvs");
             uint64_t cacheKey = uz::AssetCache::ComputeKey(
                 t->importer->Name(), t->importer->Version(), t->sourceHash, optionsHash);
 
@@ -594,6 +884,7 @@ int main(int argc, char** argv) {
                     {"entry_point", t->options.entryPoint},
                     {"texture_format", TextureFormatName(t->options.textureCompression)},
                     {"texture_srgb", t->options.textureSRGB ? "true" : "false"},
+                    {"generate_lightmap_uvs", t->options.generateLightmapUVs ? "true" : "false"},
                 };
                 std::string cachePath = cache.CacheDirectory() + "/imported/" +
                                         uz::HashToHex(cacheKey) + ".bin";

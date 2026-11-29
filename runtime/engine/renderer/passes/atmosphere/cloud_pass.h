@@ -83,6 +83,10 @@ struct CloudPassInput {
     rg::RgResourceId velocityRes{};
     RHITextureHandle transmittanceLut{};
     bool aerialPerspectiveAvailable = false;
+    uint32_t transmittanceLutSrv = UINT32_MAX;   ///< Sky transmittance LUT SRV for the sun reaching the clouds (UINT32_MAX = none).
+    float    atmosphereBottomKm = 6360.0f;       ///< SkyAtmosphereComponent::bottomRadiusKm.
+    float    atmosphereTopKm = 6420.0f;          ///< bottomRadiusKm + atmosphereHeightKm.
+    bool     perSampleAtmosphericLightTransmittance = false; ///< VolumetricCloudsComponent::usePerSampleAtmosphericLightTransmittance.
     float    globalCoverage;
     float    minStepSize = 0.01f;
     float    maxStepSize = 0.5f;

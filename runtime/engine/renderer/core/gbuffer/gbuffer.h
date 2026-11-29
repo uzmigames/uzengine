@@ -99,6 +99,19 @@ public:
     /// * `device` — RHI device. Must be the same device used for `Create()`.
     void Destroy(IRHIDevice* device);
 
+    /// Allocates the optional baked-irradiance target (RT4, RGBA16Float) at the GBuffer's
+    /// resolution. Created on demand by the scene renderer only while `r.Lightmap >= 1`
+    /// (phase2_baked-lightmap-gi Phase C, D2-a): at the default `r.Lightmap = 0` nothing is
+    /// allocated and the GBuffer is the four-target layout above. `Create()` / `Resize()` never
+    /// allocate it; `Destroy()` releases it with the other targets.
+    ///
+    /// # Returns
+    /// `true` if the target exists on return (already allocated or allocated now).
+    [[nodiscard]] bool CreateLightmapTarget(IRHIDevice* device);
+
+    /// Releases the baked-irradiance target only (no-op when it was never created).
+    void DestroyLightmapTarget(IRHIDevice* device);
+
     /// Returns true if all textures are allocated and valid.
     ///
     /// # Returns
@@ -115,6 +128,11 @@ public:
     RHITextureHandle velocity;     ///< RG16Float — screen-space motion vectors (TAA / motion blur)
     RHITextureHandle positionWS;   ///< RGBA32Float — world-space position (RGB), debug/verification target
     RHITextureHandle emissive;     ///< RGBA16Float — HDR emissive color (RGB), a unused
+    /// RGBA16Float — baked lightmap irradiance E/pi (RGB, scene-radiance units, albedo excluded) and
+    /// the atlas alpha (A, 0 = the pixel has no baked lighting). Written by the UZ_LIGHTMAP GBuffer
+    /// permutation, read by the UZ_LIGHTMAP deferred lighting permutation. Invalid unless
+    /// `CreateLightmapTarget()` ran (r.Lightmap >= 1).
+    RHITextureHandle lightmap;
 
     // ─────────────────────────────────────────────────────────────────────────
     // SRV indices — bindless descriptor heap indices for lighting pass reads
@@ -128,6 +146,7 @@ public:
     uint32_t velocitySRV    = UINT32_MAX;    ///< Bindless SRV index for velocity texture.
     uint32_t positionWSSRV  = UINT32_MAX;    ///< Bindless SRV index for world-space position texture.
     uint32_t emissiveSRV    = UINT32_MAX;    ///< Bindless SRV index for emissive texture.
+    uint32_t lightmapSRV    = UINT32_MAX;    ///< Bindless SRV index for the baked-irradiance target (RT4).
 
     uint32_t width = 0;   ///< Current render target width in texels.
     uint32_t height = 0;  ///< Current render target height in texels.

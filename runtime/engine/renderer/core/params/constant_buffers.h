@@ -425,9 +425,15 @@ struct PerObjectCB {
     ///   bits [24:27] = shadingModelID (EShadingModel, 4-bit, 0-15).
     ///   bits [28:31] = clearCoatRoughness * 15 (4-bit, 16 levels, only when smID==4).
     uint32_t materialFlags = 0;
+    // Optional lightmap tail. The stock shaders and uploads use only bytes 0..255.
+    Vec4 lightmapScaleBias = {1.0f, 1.0f, 0.0f, 0.0f};
+    uint32_t lightmapAtlasIndex = 0;
+    uint32_t _lightmapPad[59] = {};
 };
 
-static_assert(sizeof(PerObjectCB) == 256, "PerObjectCB must be 256 bytes (D3D12 CB alignment)");
+static_assert(offsetof(PerObjectCB, lightmapScaleBias) == 256);
+static_assert(offsetof(PerObjectCB, lightmapAtlasIndex) == 272);
+static_assert(sizeof(PerObjectCB) == 512, "PerObjectCB includes an optional aligned lightmap tail");
 
 // ─────────────────────────────────────────────────────────────────────────────
 // LightingCB — bound at b2 (root CBV slot 2, reused from PerObjectCB slot in fullscreen deferred passes)

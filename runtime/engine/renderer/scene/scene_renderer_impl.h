@@ -71,11 +71,12 @@
     /// r.Shadows.SoftPCSS.Denoise: the UZ_SHADOW_DENOISE permutations of the lighting pipelines above (slot bits:
     /// cloud ground shadows, rect lights, shaped lights, area-light shadows), built on first use
     /// (frame_lighting_pass.cpp); the stock pipelines stay byte-identical.
-    RHIShaderHandle   m_sunShadowDenoiseLightingPS[16];
-    RHIPipelineHandle m_sunShadowDenoiseLightingPipeline[16];
-    bool              m_sunShadowDenoisePipelineFailed[16] = {};
+    RHIShaderHandle   m_sunShadowDenoiseLightingPS[64];
+    RHIPipelineHandle m_sunShadowDenoiseLightingPipeline[64];
+    bool              m_sunShadowDenoisePipelineFailed[64] = {};
     RHIPipelineHandle EnsureSunShadowDenoiseLightingPipeline(bool cloudGroundShadows, bool rectLights,
-                                                             bool shapedLights, bool areaShadows);
+                                                             bool shapedLights, bool areaShadows,
+                                                             bool denoise, bool lightmap);
 
     // ── GBuffer + Shadow Atlas ─────────────────────────────────────────────
 
@@ -229,6 +230,10 @@
     std::unique_ptr<RTManager> m_rtManager;          ///< BLAS/TLAS/SBT lifecycle, gated by r.RayTracing CVar.
     std::unique_ptr<RTUVTestPass> m_rtUVTestPass;    ///< RT UV gradient test pass (r.RayTracing.TestPass).
     std::unique_ptr<PipelinePathTracerPass> m_pipelinePathTracer; ///< Lazy, --path-trace only.
+    /// Offline lightmap bake (--bake-lightmaps, phase2_baked-lightmap-gi Phase D): created on the
+    /// first frame after RequestLightmapBake, traces with the path tracer's scene tables.
+    std::unique_ptr<LightmapBaker> m_lightmapBaker;
+    std::unique_ptr<LightmapBakeRequest> m_lightmapBakePending; ///< Request waiting for its first frame.
 
     // ── Auto-Exposure ──────────────────────────────────────────────────────
     std::unique_ptr<AutoExposure> m_autoExposure;   ///< GPU histogram-based eye adaptation.
@@ -1017,6 +1022,11 @@
     /// deferred lighting (or debug view) pass.
     void RegisterLightingPasses(rg::RgBuilder& rgBuilder, FrameContext& ctx);
 
+    /// Registers the lightmap baker's passes for this frame while a bake is pending or active
+    /// (frame_lighting.cpp). Independent of r.Lightmap: the bake produces the atlas, the CVar
+    /// consumes it.
+    void RegisterLightmapBakePasses(rg::RgBuilder& rgBuilder, FrameContext& ctx);
+
     // ── RegisterLightingPasses sub-helpers (frame_ao_passes.cpp, frame_gi_passes.cpp,
     //    frame_lighting_pass.cpp, frame_atmosphere_passes.cpp) ───────────────
 
@@ -1040,6 +1050,10 @@
     /// the switch off, or without the ray-traced reflections (the only consumer in stage 1),
     /// nothing is registered and nothing allocated.
     void RegisterSurfaceCacheResolvePass(rg::RgBuilder& rgBuilder, FrameContext& ctx);
+    /// GI-01: the GI lighting record (the cache's binding record with the table unbound and the frame's light
+    /// list) published without the cache (`r.GI.LocalLights`); registered by RegisterSurfaceCacheResolvePass in
+    /// the cache's place when `r.GI.SurfaceCache` is off, once per frame.
+    void RegisterGILightingRecordPass(rg::RgBuilder& rgBuilder, FrameContext& ctx);
 
     /// Registers the surface radiance cache feed trace (Phase D stage 3, `r.GI.SurfaceCache.FeedRays`):
     /// after the radiance-cache probe trace (its completed SH buffer is the hit's indirect term)

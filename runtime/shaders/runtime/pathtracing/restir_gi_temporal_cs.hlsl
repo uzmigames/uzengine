@@ -21,27 +21,37 @@ void main(uint3 id : SV_DispatchThreadID) {
     float selectedTarget = RestirVisibilityTarget(RestirTarget(GIContribution(surface, r.sample)), r.visibility);
     r.weightSum = selectedTarget * r.W;
     if (restirHistory != 0u && giRestirTemporal != 0u && r.M > 0u) {
-        GIReservoir old = previous[index];
-        float tolerance = max(0.01, length(surface.position - cameraPos.xyz) * 1e-4);
-        if (old.M > 0u && dot(old.surfaceNormal, surface.normal) >= 0.9
-            && abs(dot(old.surfacePosition - surface.position, surface.normal)) <= tolerance) {
-            uint oldM = min(old.M, 19u);
-            RestirSurface source = GISource(old);
-            float currentHere = selectedTarget;
-            float unusedVisibility, oldVisibilityHere;
-            float currentThere = GIVisibleTarget(source, r.sample, unusedVisibility);
-            float oldHere = GIVisibleTarget(surface, old.sample, oldVisibilityHere);
-            float oldThere = RestirVisibilityTarget(RestirTarget(GIContribution(source, old.sample)), old.visibility);
-            r.weightSum = RestirReuseWeight(currentHere, r.W,
-                RestirMIS(currentHere, 1u, currentHere + float(oldM) * currentThere));
-            float weight = RestirReuseWeight(oldHere, old.W,
-                RestirMIS(oldThere, oldM, oldHere + float(oldM) * oldThere));
-            if (RestirStream(r.weightSum, weight, RestirRandom(index, sampleIndex, 301u))) {
-                r.sample = old.sample;
-                r.visibility = oldVisibilityHere;
-                selectedTarget = oldHere;
+        // GI-06: restirHistory is the SRV index + 1 of last frame's camera (the DI pass's binding;
+        // the GI dispatch used to pass a bare 0/1 and read `previous[index]`, so under any camera
+        // motion the reservoir at the same pixel was another surface, the gate rejected it and M
+        // reset to 1 every frame). An unchanged camera keeps the same pixel exactly; a moved camera
+        // reprojects this frame's primary hit through last frame's view-projection, as DI does.
+        StructuredBuffer<RestirCameraHistory> cameras = ResourceDescriptorHeap[restirHistory - 1u];
+        RestirCameraHistory camera = cameras[0];
+        int2 historyPixel;
+        if (RestirHistoryPixel(camera, surface.position, int2(id.xy), restirWidth, restirHeight, historyPixel)) {
+            GIReservoir old = previous[uint(historyPixel.y) * restirWidth + uint(historyPixel.x)];
+            float tolerance = max(0.01, length(surface.position - cameraPos.xyz) * 1e-4);
+            if (old.M > 0u && dot(old.surfaceNormal, surface.normal) >= 0.9
+                && abs(dot(old.surfacePosition - surface.position, surface.normal)) <= tolerance) {
+                uint oldM = min(old.M, 19u);
+                RestirSurface source = GISource(old);
+                float currentHere = selectedTarget;
+                float unusedVisibility, oldVisibilityHere;
+                float currentThere = GIVisibleTarget(source, r.sample, unusedVisibility);
+                float oldHere = GIVisibleTarget(surface, old.sample, oldVisibilityHere);
+                float oldThere = RestirVisibilityTarget(RestirTarget(GIContribution(source, old.sample)), old.visibility);
+                r.weightSum = RestirReuseWeight(currentHere, r.W,
+                    RestirMIS(currentHere, 1u, currentHere + float(oldM) * currentThere));
+                float weight = RestirReuseWeight(oldHere, old.W,
+                    RestirMIS(oldThere, oldM, oldHere + float(oldM) * oldThere));
+                if (RestirStream(r.weightSum, weight, RestirRandom(index, sampleIndex, 301u))) {
+                    r.sample = old.sample;
+                    r.visibility = oldVisibilityHere;
+                    selectedTarget = oldHere;
+                }
+                r.M += oldM;
             }
-            r.M += oldM;
         }
     }
     r.W = RestirReuseFinalize(r.weightSum, selectedTarget);

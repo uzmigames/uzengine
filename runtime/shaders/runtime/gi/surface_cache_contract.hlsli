@@ -115,6 +115,7 @@ static const uint kSurfaceCacheFlagEmissive     = 64u;       // stage 2: the hit
 static const uint kSurfaceCacheFlagSdfReads     = 128u;      // stage 3: the SDF consumers read (r.GI.SurfaceCache.SdfReads)
 static const uint kSurfaceCacheFlagRelight      = 256u;      // stage 4: the relight schedule runs (a lighting change bumps the generation, no clear)
 static const uint kSurfaceCacheFlagMultiBounce  = 512u;      // stage 4: the cell-indirect gather owns the indirect part of `other`
+static const uint kSurfaceCacheFlagLightsTopK   = 1024u;     // GI-10 A/B (r.GI.LocalLights.TopK): a hit keeps the K STRONGEST lights, truncated (the stage-2 rule) instead of the K-reservoir selection
 
 // ─── Stage 2: the frame's local lights at a shaded hit ───────────────────────────────────────────
 // One record per point / spot / rect light of the frame (`SurfaceCacheParams::lightsSrv`, at most
@@ -130,6 +131,11 @@ static const uint  kSurfaceCacheLightTypeMask   = 3u;
 static const uint  kSurfaceCacheLightInverseSquared = 4u;    // point / spot: PointLightData::flags bit 0
 static const uint  kSurfaceCacheLightTwoSided   = 8u;        // rect: RectLightData::flags bit 0
 static const float kSurfaceCachePi              = 3.14159265358979323846f;
+// GI-01: an SDF consumer's shadow ray toward a light stops this short of it (cm). The expanded field
+// registers a surface up to its 5 cm hit tolerance early and a light usually sits inside its fixture's
+// band, so the last 2 x 5 cm are not traced (the TLAS writers stop kSurfaceCacheSurfaceBias short for
+// the coincident-emitter case; the field needs the wider margin).
+static const float kSurfaceCacheSdfShadowClearance = 10.0f;
 
 // 80 bytes; mirrored by `uz::SurfaceCacheLightGPU` (gi/surface_radiance_cache.h). The deferred
 // lighting's per-light scalars with the receiver-independent factors folded in: `color` carries
@@ -189,7 +195,10 @@ static const uint kSurfaceCacheResolveFlagRelightOwnsSun = 4u;
 // sixth (the camera position of the level rule D3 for the consumers that bind no PerFrameCB: the
 // radiance-cache trace, the DDGI trace and the feed); stage 4 fills two pads (the cell-indirect
 // EMA horizon, the lighting generation the relight pass compares a record against) and binds
-// `surfaceUav`.
+// `surfaceUav`. GI-01 fills the last pad (`sdfLocalLights`, K for the SDF consumers) and lets the
+// record be published WITHOUT the table (`r.GI.LocalLights` with the cache off): every table field
+// is then the sentinel and no stage 1-4 flag is set, so `SurfaceCacheQuery` / `SurfaceCacheUpdate*`
+// find no cell and every consumer shades the light list inline, exactly as it does on a cache miss.
 
 struct SurfaceCacheParams {
     uint  keysUav;          // RWStructuredBuffer<uint2>  keys (0,0 = empty)
@@ -215,7 +224,7 @@ struct SurfaceCacheParams {
     float cameraPosX;       // stage 3: the frame's camera position (the level rule D3 for every consumer)
     float cameraPosY;
     float cameraPosZ;
-    float _pad2;
+    uint  sdfLocalLights;   // GI-01: K for the SDF consumers (the final gather, the deferred SDF reflections, the radiance-cache trace): lights shaded with a field shadow trace each at an SDF hit (0 = none)
 };
 
 #ifndef __cplusplus
@@ -357,6 +366,53 @@ UZ_SC_FUNC bool SurfaceCacheRefresh(uint rayId, uint frame, uint refreshRate) {
     seed.x = rayId;
     seed.y = frame * 2654435761u;
     return (SurfaceCacheHash(seed) % refreshRate) == 0u;
+}
+
+// ─── GI-10: the reservoir selection of the K lights a hit traces ─────────────────────────────
+// A hit with more than K relevant lights (w > 0) keeps K independent weighted reservoirs instead of
+// the K strongest: reservoir s streams every relevant light once and ends up holding light i with
+// probability w_i / W (Chao's weighted reservoir sampling: the candidate replaces the held light with
+// probability w / running sum), W being the sum of the relevances. The estimate of the direct term
+// sum_i f_i V_i is (1 / K) sum_s f_{i_s} V_{i_s} W / w_{i_s}: unbiased for every K >= 1 and every
+// light count, since E[f_i V_i (W / w_i) 1{i_s = i}] = (w_i / W) f_i V_i W / w_i = f_i V_i. The
+// per-slot factor W / (K w_i) is what a consumer multiplies the shaded light by. With w = the
+// luminance of f the unshadowed luminance of every slot's estimate is exactly W, so the only variance
+// is the lights' chroma and visibility and no estimate exceeds the unshadowed total (no fireflies).
+// With at most K relevant lights the selection enumerates them all with weight 1: the exact sum, the
+// stage-2 result bit for bit. The variates come from one hash per candidate, shifted per slot by the
+// golden ratio (each slot's sequence is uniform and independent across candidates, so each reservoir
+// is a valid sampler; the slots are stratified against each other, which only lowers the variance).
+// @ref Chao 1982 "A general purpose unequal probability sampling plan" (weighted reservoir sampling)
+// @ref Talbot, Cline, Egbert 2005 "Importance Resampling for Global Illumination" (the RIS weight)
+
+// The candidate's variate: uniform in [0, 1) from (seed, candidate index), 24 bits.
+UZ_SC_FUNC float SurfaceCacheSelectionUniform(uint seed, uint candidate) {
+    uint2 key;
+    key.x = seed;
+    key.y = candidate * 2654435761u + 2654435769u;
+    return (float)(SurfaceCacheHash(key) >> 8) * (1.0f / 16777216.0f);
+}
+
+// Slot s's variate from the candidate's: shifted s times by the golden ratio conjugate, modulo 1.
+UZ_SC_FUNC float SurfaceCacheReservoirUniform(float u, uint slot) {
+    float v = u + (float)slot * 0.6180339887498949f;
+    return v - SurfaceCacheFloor(v);
+}
+
+// The reservoir update: the candidate (relevance `weight`, already in `runningSum`) replaces the held light.
+UZ_SC_FUNC bool SurfaceCacheReservoirAccepts(float u, float weight, float runningSum) {
+    return u * runningSum < weight;
+}
+
+// The estimator weight of a held light: W / (K w_i). 0 for a slot that held nothing.
+UZ_SC_FUNC float SurfaceCacheReservoirWeight(float weightSum, float weight, uint reservoirs) {
+    uint k = reservoirs > 0u ? reservoirs : 1u;
+    return weight > 0.0f ? weightSum / ((float)k * weight) : 0.0f;
+}
+
+// True when every relevant light fits the K slots: the hit traces them all with weight 1.
+UZ_SC_FUNC bool SurfaceCacheSelectionEnumerates(uint relevant, uint k) {
+    return relevant <= k;
 }
 
 // ─── Stage 3: the SDF consumers' snap and the reader policy (D7, D8) ─────────────────────────
